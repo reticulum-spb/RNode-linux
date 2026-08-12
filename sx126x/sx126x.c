@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
+#include <errno.h>
 #include <syslog.h>
 #include <unistd.h>
 #include <math.h>
@@ -127,6 +128,17 @@ static sx126x_tx_done_callback_t    tx_done_callback = NULL;
 static sx126x_medium_callback_t     medium_callback = NULL;
 static sx126x_timeout_callback_t    timeout_callback = NULL;
 
+static const char *state_name(state_t radio_state) {
+    switch (radio_state) {
+        case SX126X_IDLE:           return "idle";
+        case SX126X_RX_SINGLE:      return "rx-single";
+        case SX126X_RX_CONTINUOUS:  return "rx-continuous";
+        case SX126X_TX:             return "tx";
+    }
+
+    return "unknown";
+}
+
 static void wait_on_busy() {
     uint16_t count = 0;
 
@@ -136,9 +148,11 @@ static void wait_on_busy() {
         count++;
 
         if (count > 100) {
-            syslog(LOG_INFO, "Busy: Timeout");
+            syslog(LOG_WARNING, "SX126x: BUSY remained asserted for %u ms in state %s",
+                   (unsigned int) count, state_name(state));
 
             if (timeout_callback) {
+                syslog(LOG_DEBUG, "SX126x: invoking timeout callback after BUSY timeout");
                 timeout_callback();
             }
             return;
@@ -147,6 +161,8 @@ static void wait_on_busy() {
 }
 
 static void switch_ant() {
+    syslog(LOG_DEBUG, "SX126x: switching antenna controls for state %s", state_name(state));
+
     switch (state) {
         case SX126X_IDLE:
             if (rx_en_line) {
@@ -198,9 +214,19 @@ static bool write_bytes(const uint8_t *buf, size_t len) {
 
     gpiod_line_set_value(cs_line, 0);
     int l = ioctl(spi_fd, SPI_IOC_MESSAGE(1), &k);
+    int saved_errno = errno;
     gpiod_line_set_value(cs_line, 1);
 
-    return (l == k.len);
+    if (l < 0) {
+        syslog(LOG_ERR, "SX126x: SPI write failed (opcode=0x%02X, length=%zu): %s",
+               len > 0 ? (unsigned int) buf[0] : 0, len, strerror(saved_errno));
+    } else if ((size_t) l != len) {
+        syslog(LOG_WARNING,
+               "SX126x: short SPI write (opcode=0x%02X, wrote=%d, expected=%zu)",
+               len > 0 ? (unsigned int) buf[0] : 0, l, len);
+    }
+
+    return (l >= 0 && (size_t) l == k.len);
 }
 
 static bool write_read_bytes(const uint8_t *buf, size_t buf_len, uint8_t *res, size_t res_len) {
@@ -224,9 +250,21 @@ static bool write_read_bytes(const uint8_t *buf, size_t buf_len, uint8_t *res, s
 
     gpiod_line_set_value(cs_line, 0);
     int l = ioctl(spi_fd, SPI_IOC_MESSAGE(2), &k);
+    int saved_errno = errno;
     gpiod_line_set_value(cs_line, 1);
 
-    return (l == (buf_len + res_len));
+    if (l < 0) {
+        syslog(LOG_ERR,
+               "SX126x: SPI write/read failed (opcode=0x%02X, write=%zu, read=%zu): %s",
+               buf_len > 0 ? (unsigned int) buf[0] : 0, buf_len, res_len,
+               strerror(saved_errno));
+    } else if ((size_t) l != buf_len + res_len) {
+        syslog(LOG_WARNING,
+               "SX126x: short SPI write/read (opcode=0x%02X, transferred=%d, expected=%zu)",
+               buf_len > 0 ? (unsigned int) buf[0] : 0, l, buf_len + res_len);
+    }
+
+    return (l >= 0 && (size_t) l == buf_len + res_len);
 }
 
 static bool read_bytes(const uint8_t *buf, uint8_t *res, size_t len) {
@@ -242,9 +280,19 @@ static bool read_bytes(const uint8_t *buf, uint8_t *res, size_t len) {
 
     gpiod_line_set_value(cs_line, 0);
     int l = ioctl(spi_fd, SPI_IOC_MESSAGE(1), &k);
+    int saved_errno = errno;
     gpiod_line_set_value(cs_line, 1);
 
-    return (l == k.len);
+    if (l < 0) {
+        syslog(LOG_ERR, "SX126x: SPI read failed (opcode=0x%02X, length=%zu): %s",
+               len > 0 ? (unsigned int) buf[0] : 0, len, strerror(saved_errno));
+    } else if ((size_t) l != len) {
+        syslog(LOG_WARNING,
+               "SX126x: short SPI read (opcode=0x%02X, transferred=%d, expected=%zu)",
+               len > 0 ? (unsigned int) buf[0] : 0, l, len);
+    }
+
+    return (l >= 0 && (size_t) l == k.len);
 }
 
 /* SX126x helpers */
@@ -424,6 +472,7 @@ static void set_irq_mask() {
 
     wait_on_busy();
     irq_setup(mask, mask, 0, 0);
+    syslog(LOG_DEBUG, "SX126x: IRQ mask configured as 0x%04X", (unsigned int) mask);
 }
 
 /* * */
@@ -432,12 +481,16 @@ static void * irq_worker(void *p) {
     struct  gpiod_line_event event;
     bool    crc_ok = true;
 
+    (void) p;
     pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);
     pthread_setcanceltype(PTHREAD_CANCEL_ASYNCHRONOUS, NULL);
+    syslog(LOG_DEBUG, "SX126x: IRQ worker started; waiting for radio initialization");
 
     while (state == SX126X_IDLE) {
         usleep(1000);
     }
+
+    syslog(LOG_DEBUG, "SX126x: IRQ worker active in state %s", state_name(state));
 
     while (true) {
         struct timespec timeout;
@@ -448,18 +501,26 @@ static void * irq_worker(void *p) {
         int res = gpiod_line_event_wait(dio1_line, &timeout);
 
         if (res == 0) {
-            syslog(LOG_INFO, "IRQ: Timeout");
+            syslog(LOG_WARNING, "SX126x: no DIO1 IRQ received for 60 seconds (state=%s)",
+                   state_name(state));
 
             if (timeout_callback) {
+                syslog(LOG_DEBUG, "SX126x: invoking timeout callback after IRQ timeout");
                 timeout_callback();
             }
+        } else if (res < 0) {
+            syslog(LOG_ERR, "SX126x: waiting for DIO1 IRQ failed: %s", strerror(errno));
         } else if (res == 1) {
             if (gpiod_line_event_read(dio1_line, &event) != 0) {
+                syslog(LOG_WARNING, "SX126x: unable to read DIO1 event: %s", strerror(errno));
                 continue;
             }
 
             if (event.event_type == GPIOD_LINE_EVENT_RISING_EDGE) {
                 uint16_t    status = get_irq_status();
+
+                syslog(LOG_DEBUG, "SX126x: DIO1 rising edge, IRQ status=0x%04X, state=%s",
+                       (unsigned int) status, state_name(state));
 
                 if (status & IRQ_CRC_ERR) {
                     syslog(LOG_INFO, "IRQ: CRC ERR");
@@ -501,11 +562,14 @@ static void * irq_worker(void *p) {
 
                     if (crc_ok) {
                         payload_tx_rx = get_rx_buffer_status();
+                        syslog(LOG_DEBUG, "SX126x: RX FIFO contains %u bytes",
+                               (unsigned int) payload_tx_rx);
 
                         if (rx_done_callback) {
                             rx_done_callback(payload_tx_rx);
                         }
-
+                    } else {
+                        syslog(LOG_DEBUG, "SX126x: discarding RX-done event because CRC failed");
                     }
                 }
 
@@ -523,6 +587,8 @@ static void * irq_worker(void *p) {
 
                 clear_irq_status(0x7F);
                 set_irq_mask();
+            } else {
+                syslog(LOG_DEBUG, "SX126x: DIO1 falling edge");
             }
         }
     }
@@ -531,9 +597,11 @@ static void * irq_worker(void *p) {
 /* * */
 
 bool sx126x_init_spi(const char *spidev, uint8_t cs_port, uint8_t cs_pin) {
+    syslog(LOG_DEBUG, "SX126x: opening SPI device %s", spidev);
     spi_fd = open(spidev, O_RDWR);
 
     if (spi_fd < 0) {
+        syslog(LOG_ERR, "SX126x: unable to open SPI device %s: %s", spidev, strerror(errno));
         return false;
     }
 
@@ -542,16 +610,26 @@ bool sx126x_init_spi(const char *spidev, uint8_t cs_port, uint8_t cs_pin) {
     struct gpiod_chip *chip = gpiod_chip_open_by_number(cs_port);
 
     if (!chip) {
+        syslog(LOG_ERR, "SX126x: unable to open GPIO chip %u for CS: %s",
+               (unsigned int) cs_port, strerror(errno));
         return false;
     }
 
     cs_line = gpiod_chip_get_line(chip, cs_pin);
 
     if (!cs_line) {
+        syslog(LOG_ERR, "SX126x: unable to get CS GPIO %u:%u: %s",
+               (unsigned int) cs_port, (unsigned int) cs_pin, strerror(errno));
         return false;
     }
 
-    gpiod_line_request_output(cs_line, "sx126x_cs", 1);
+    if (gpiod_line_request_output(cs_line, "sx126x_cs", 1) < 0) {
+        syslog(LOG_ERR, "SX126x: unable to configure CS GPIO %u:%u as output: %s",
+               (unsigned int) cs_port, (unsigned int) cs_pin, strerror(errno));
+        return false;
+    }
+
+    syslog(LOG_DEBUG, "SX126x: SPI and CS initialized");
 
     return true;
 }
@@ -562,16 +640,26 @@ bool sx126x_init_rst(uint8_t port, uint8_t pin) {
     syslog(LOG_INFO, "RST GPIO %i:%i", (int) port, (int) pin);
 
     if (!chip) {
+        syslog(LOG_ERR, "SX126x: unable to open GPIO chip %u for RST: %s",
+               (unsigned int) port, strerror(errno));
         return false;
     }
 
     rst_line = gpiod_chip_get_line(chip, pin);
 
     if (!rst_line) {
+        syslog(LOG_ERR, "SX126x: unable to get RST GPIO %u:%u: %s",
+               (unsigned int) port, (unsigned int) pin, strerror(errno));
         return false;
     }
 
-    gpiod_line_request_output(rst_line, "sx126x_rst", 0);
+    if (gpiod_line_request_output(rst_line, "sx126x_rst", 0) < 0) {
+        syslog(LOG_ERR, "SX126x: unable to configure RST GPIO %u:%u as output: %s",
+               (unsigned int) port, (unsigned int) pin, strerror(errno));
+        return false;
+    }
+
+    syslog(LOG_DEBUG, "SX126x: RST GPIO initialized");
 
     return true;
 }
@@ -582,16 +670,26 @@ bool sx126x_init_busy(uint8_t port, uint8_t pin) {
     syslog(LOG_INFO, "Busy GPIO %i:%i", (int) port, (int) pin);
 
     if (!chip) {
+        syslog(LOG_ERR, "SX126x: unable to open GPIO chip %u for BUSY: %s",
+               (unsigned int) port, strerror(errno));
         return false;
     }
 
     busy_line = gpiod_chip_get_line(chip, pin);
 
     if (!busy_line) {
+        syslog(LOG_ERR, "SX126x: unable to get BUSY GPIO %u:%u: %s",
+               (unsigned int) port, (unsigned int) pin, strerror(errno));
         return false;
     }
 
-    gpiod_line_request_input(busy_line, "sx126x_busy");
+    if (gpiod_line_request_input(busy_line, "sx126x_busy") < 0) {
+        syslog(LOG_ERR, "SX126x: unable to configure BUSY GPIO %u:%u as input: %s",
+               (unsigned int) port, (unsigned int) pin, strerror(errno));
+        return false;
+    }
+
+    syslog(LOG_DEBUG, "SX126x: BUSY GPIO initialized");
 
     return true;
 }
@@ -602,21 +700,36 @@ bool sx126x_init_dio1(uint8_t port, uint8_t pin) {
     syslog(LOG_INFO, "DIO1 GPIO %i:%i", (int) port, (int) pin);
 
     if (!chip) {
+        syslog(LOG_ERR, "SX126x: unable to open GPIO chip %u for DIO1: %s",
+               (unsigned int) port, strerror(errno));
         return false;
     }
 
     dio1_line = gpiod_chip_get_line(chip, pin);
 
     if (!dio1_line) {
+        syslog(LOG_ERR, "SX126x: unable to get DIO1 GPIO %u:%u: %s",
+               (unsigned int) port, (unsigned int) pin, strerror(errno));
         return false;
     }
 
-    gpiod_line_request_both_edges_events(dio1_line, "sx126x_dio1");
+    if (gpiod_line_request_both_edges_events(dio1_line, "sx126x_dio1") < 0) {
+        syslog(LOG_ERR, "SX126x: unable to configure DIO1 GPIO %u:%u for events: %s",
+               (unsigned int) port, (unsigned int) pin, strerror(errno));
+        return false;
+    }
 
     pthread_t thread;
 
-    pthread_create(&thread, NULL, irq_worker, NULL);
+    int err = pthread_create(&thread, NULL, irq_worker, NULL);
+
+    if (err != 0) {
+        syslog(LOG_ERR, "SX126x: unable to create IRQ worker thread: %s", strerror(err));
+        return false;
+    }
+
     pthread_detach(thread);
+    syslog(LOG_DEBUG, "SX126x: DIO1 GPIO and IRQ worker initialized");
 
     return true;
 }
@@ -627,16 +740,26 @@ bool sx126x_init_tx_en(uint8_t port, uint8_t pin) {
     syslog(LOG_INFO, "TX EN GPIO %i:%i", (int) port, (int) pin);
 
     if (!chip) {
+        syslog(LOG_ERR, "SX126x: unable to open GPIO chip %u for TX_EN: %s",
+               (unsigned int) port, strerror(errno));
         return false;
     }
 
     tx_en_line = gpiod_chip_get_line(chip, pin);
 
     if (!tx_en_line) {
+        syslog(LOG_ERR, "SX126x: unable to get TX_EN GPIO %u:%u: %s",
+               (unsigned int) port, (unsigned int) pin, strerror(errno));
         return false;
     }
 
-    gpiod_line_request_output(tx_en_line, "sx126x_tx_en", 0);
+    if (gpiod_line_request_output(tx_en_line, "sx126x_tx_en", 0) < 0) {
+        syslog(LOG_ERR, "SX126x: unable to configure TX_EN GPIO %u:%u as output: %s",
+               (unsigned int) port, (unsigned int) pin, strerror(errno));
+        return false;
+    }
+
+    syslog(LOG_DEBUG, "SX126x: TX_EN GPIO initialized");
 
     return true;
 }
@@ -647,16 +770,26 @@ bool sx126x_init_rx_en(uint8_t port, uint8_t pin) {
     syslog(LOG_INFO, "RX EN GPIO %i:%i", (int) port, (int) pin);
 
     if (!chip) {
+        syslog(LOG_ERR, "SX126x: unable to open GPIO chip %u for RX_EN: %s",
+               (unsigned int) port, strerror(errno));
         return false;
     }
 
     rx_en_line = gpiod_chip_get_line(chip, pin);
 
     if (!rx_en_line) {
+        syslog(LOG_ERR, "SX126x: unable to get RX_EN GPIO %u:%u: %s",
+               (unsigned int) port, (unsigned int) pin, strerror(errno));
         return false;
     }
 
-    gpiod_line_request_output(rx_en_line, "sx126x_rx_en", 0);
+    if (gpiod_line_request_output(rx_en_line, "sx126x_rx_en", 0) < 0) {
+        syslog(LOG_ERR, "SX126x: unable to configure RX_EN GPIO %u:%u as output: %s",
+               (unsigned int) port, (unsigned int) pin, strerror(errno));
+        return false;
+    }
+
+    syslog(LOG_DEBUG, "SX126x: RX_EN GPIO initialized");
 
     return true;
 }
@@ -678,6 +811,7 @@ void sx126x_set_timeout_callback(sx126x_timeout_callback_t callback) {
 }
 
 bool sx126x_begin() {
+    syslog(LOG_DEBUG, "SX126x: beginning reset and LoRa initialization sequence");
     gpiod_line_set_value(rst_line, 0);
     usleep(10000);
     gpiod_line_set_value(rst_line, 1);
@@ -687,27 +821,39 @@ bool sx126x_begin() {
     switch_ant();
 
     if (!set_standby(STANDBY_RC)) {
+        syslog(LOG_ERR, "SX126x: failed to enter RC standby mode");
         return false;
     }
 
-    if ((sx126x_get_status_mode() & 0x70) != STATUS_MODE_STDBY_RC) {
+    status_mode_t status = sx126x_get_status_mode() & 0x70;
+
+    if (status != STATUS_MODE_STDBY_RC) {
+        syslog(LOG_ERR, "SX126x: unexpected mode 0x%02X after reset (expected 0x%02X)",
+               (unsigned int) status, (unsigned int) STATUS_MODE_STDBY_RC);
         return false;
     }
 
     if (!set_packet_type(LORA_MODEM)) {
+        syslog(LOG_ERR, "SX126x: failed to select LoRa packet type");
         return false;
     }
 
     uint8_t base_addr[] = { 0x8F, 0, 0 };
 
     wait_on_busy();
-    write_bytes(base_addr, sizeof(base_addr));
+    if (!write_bytes(base_addr, sizeof(base_addr))) {
+        syslog(LOG_ERR, "SX126x: failed to configure FIFO base addresses");
+        return false;
+    }
 
     set_irq_mask();
+    syslog(LOG_DEBUG, "SX126x: initialization sequence complete");
     return true;
 }
 
 void sx126x_set_dio3_txco_ctrl(uint8_t voltage, uint16_t delay) {
+    syslog(LOG_DEBUG, "SX126x: configuring DIO3 TCXO voltage=0x%02X delay=0x%04X",
+           (unsigned int) voltage, (unsigned int) delay);
     uint8_t msg[] = { 0x97, voltage, (delay >> 16) & 0xFF, (delay >> 8) & 0xFF, delay &0xFF };
 
     write_bytes(msg, sizeof(msg));
@@ -717,6 +863,8 @@ void sx126x_set_dio3_txco_ctrl(uint8_t voltage, uint16_t delay) {
 }
 
 void sx126x_recalibrate() {
+    syslog(LOG_DEBUG, "SX126x: recalibrating radio and image (range=0x%02X..0x%02X)",
+           (unsigned int) save_calibrate_min, (unsigned int) save_calibrate_max);
     set_standby(STANDBY_RC);
     calibrate(0xFF);
 
@@ -745,6 +893,10 @@ void sx126x_set_freq(uint64_t x) {
     wait_on_busy();
     calibrate_image(save_calibrate_min, save_calibrate_max);
 
+    syslog(LOG_DEBUG, "SX126x: setting frequency=%llu Hz, calibration=0x%02X..0x%02X",
+           (unsigned long long) x, (unsigned int) save_calibrate_min,
+           (unsigned int) save_calibrate_max);
+
     uint64_t    freq = x * 33554432 / 32000000;
     uint8_t     msg[] = { 0x86, (freq >> 24) & 0xFF, (freq >> 16) & 0xFF, (freq >> 8) & 0xFF, freq & 0xFF };
 
@@ -755,6 +907,8 @@ void sx126x_set_freq(uint64_t x) {
 void sx126x_set_tx_power(uint8_t db) {
     /* Tuned for E22-...M30S */
 
+    uint8_t requested_db = db;
+
     if (db > 30) {
         db = 30;
     }
@@ -762,6 +916,9 @@ void sx126x_set_tx_power(uint8_t db) {
     if (db < 8) {
         db = 8;
     }
+
+    syslog(LOG_DEBUG, "SX126x: setting TX power request=%u dBm, clamped=%u dBm",
+           (unsigned int) requested_db, (unsigned int) db);
 
     uint8_t pa_config[] = { 0x95, 0x04, 0x07, 0x00, 0x01 };
 
@@ -778,7 +935,7 @@ void sx126x_set_tx_power(uint8_t db) {
     int8_t tx_params[] = { 0x8E, db - 17, PA_RAMP_200U };
 
     wait_on_busy();
-    write_bytes(tx_params, sizeof(tx_params));
+    write_bytes((const uint8_t *) tx_params, sizeof(tx_params));
 }
 
 void sx126x_set_lora_modulation(uint8_t sf, bw_t bw, cr_t cr, ldro_t ldro) {
@@ -805,11 +962,21 @@ void sx126x_set_lora_modulation(uint8_t sf, bw_t bw, cr_t cr, ldro_t ldro) {
     symbol_time_ms = (1.0f / symbol_rate) * 1000.0f;
     bitrate = (uint32_t) (save_sf * ((4.0f / (float) save_cr) / ((float)(pow(2, save_sf)) / ((float)save_bw / 1000.0f))) * 1000.0f);
 
+    syslog(LOG_DEBUG,
+           "SX126x: LoRa modulation SF=%u, BW=%u Hz, CR=4/%u, LDRO=%s, symbol_time=%.3f ms, bitrate=%u bps",
+           (unsigned int) save_sf, (unsigned int) save_bw, (unsigned int) save_cr,
+           save_ldro ? "on" : "off", (double) symbol_time_ms, (unsigned int) bitrate);
+
     wait_on_busy();
     write_bytes(msg, sizeof(msg));
 }
 
 void sx126x_set_lora_packet(header_type_t header_type, uint8_t preamble_len, uint8_t payload_len, crc_t crc) {
+    syslog(LOG_DEBUG,
+           "SX126x: LoRa packet parameters header=%s, preamble=%u, payload=%u, CRC=%s",
+           header_type == HEADER_EXPLICIT ? "explicit" : "implicit",
+           (unsigned int) preamble_len, (unsigned int) payload_len,
+           crc == CRC_ON ? "on" : "off");
     wait_on_busy();
     set_packet_params_loRa(preamble_len, header_type, payload_len, crc);
 
@@ -820,6 +987,7 @@ void sx126x_set_lora_packet(header_type_t header_type, uint8_t preamble_len, uin
 }
 
 void sx126x_set_sync_word(uint16_t x) {
+    syslog(LOG_DEBUG, "SX126x: setting LoRa sync word=0x%04X", (unsigned int) x);
     uint8_t msg[] = { (x >> 8) & 0xFF, x & 0xFF };
 
     if (x <= 0xFF) {
@@ -834,16 +1002,24 @@ void sx126x_set_sync_word(uint16_t x) {
 void sx126x_begin_packet() {
     payload_tx_rx = 0;
     fifo_tx_addr_ptr = 0;
+    syslog(LOG_DEBUG, "SX126x: TX packet buffer reset");
 }
 
 void sx126x_write(const uint8_t *buf, uint8_t len) {
     wait_on_busy();
-    write_buffer(buf, len);
+    if (!write_buffer(buf, len)) {
+        syslog(LOG_ERR, "SX126x: failed to write %u bytes to TX FIFO", (unsigned int) len);
+        return;
+    }
 
     payload_tx_rx += len;
+    syslog(LOG_DEBUG, "SX126x: wrote %u bytes to TX FIFO (total=%u)",
+           (unsigned int) len, (unsigned int) payload_tx_rx);
 }
 
 void sx126x_end_packet() {
+    syslog(LOG_DEBUG, "SX126x: starting TX of %u-byte FIFO payload",
+           (unsigned int) payload_tx_rx);
     state = SX126X_TX;
 
     wait_on_busy();
@@ -857,6 +1033,8 @@ void sx126x_end_packet() {
 }
 
 void sx126x_request(uint32_t timeout) {
+    uint32_t requested_timeout = timeout;
+
     if (timeout == RX_CONTINUOUS) {
         state = SX126X_RX_CONTINUOUS;
     } else {
@@ -876,6 +1054,8 @@ void sx126x_request(uint32_t timeout) {
 
     wait_on_busy();
     set_rx(timeout);
+    syslog(LOG_DEBUG, "SX126x: RX requested mode=%s, timeout_request=0x%06X, timeout_raw=0x%06X",
+           state_name(state), (unsigned int) requested_timeout, (unsigned int) timeout);
 }
 
 uint8_t sx126x_available() {
@@ -891,6 +1071,9 @@ void sx126x_read(uint8_t *buf, uint16_t len) {
     } else  {
         payload_tx_rx = 0;
     }
+
+    syslog(LOG_DEBUG, "SX126x: read %u bytes from RX FIFO (remaining=%u)",
+           (unsigned int) len, (unsigned int) payload_tx_rx);
 }
 
 void sx126x_packet_signal(float *rssi, float *snr, float *signal_rssi) {
@@ -912,11 +1095,9 @@ void sx126x_packet_signal_raw(uint8_t *rssi, int8_t *snr, uint8_t *signal_rssi) 
 }
 
 int8_t sx126x_current_rssi() {
-    int8_t rssi;
-
     wait_on_busy();
 
-    return -get_current_rssi(&rssi) / 2;
+    return -get_current_rssi() / 2;
 }
 
 uint32_t sx126x_air_time(uint16_t len, uint32_t *preamble_ms, uint32_t *data_ms) {
@@ -940,7 +1121,13 @@ uint32_t sx126x_air_time(uint16_t len, uint32_t *preamble_ms, uint32_t *data_ms)
         *data_ms = data;
     }
 
-    return preamble + data;
+    uint32_t total = preamble + data;
+
+    syslog(LOG_DEBUG,
+           "SX126x: airtime estimate length=%u bytes, preamble=%u ms, data=%u ms, total=%u ms",
+           (unsigned int) len, (unsigned int) preamble, (unsigned int) data,
+           (unsigned int) total);
+    return total;
 }
 
 state_t sx126x_get_state() {
@@ -952,6 +1139,8 @@ status_mode_t sx126x_get_status_mode() {
     uint8_t res[] = { 0x00, 0x00 };
 
     read_bytes(msg, res, sizeof(msg));
+
+    syslog(LOG_DEBUG, "SX126x: status byte=0x%02X", (unsigned int) res[1]);
 
     return res[1];
 }

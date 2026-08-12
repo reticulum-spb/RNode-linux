@@ -8,6 +8,7 @@
 
 #include <stdlib.h>
 #include <stdio.h>
+#include <syslog.h>
 #include "csma.h"
 #include "sx126x.h"
 #include "util.h"
@@ -56,7 +57,7 @@ static long map(long x, long in_min, long in_max, long out_min, long out_max) {
 
 static void update_csma_parameters() {
     int32_t airtime_pct = channel.airtime * 100;
-    int32_t new_cw_band = cw.band;
+    int32_t new_cw_band;
 
     if (airtime_pct <= CSMA_BAND_1_MAX_AIRTIME) {
         new_cw_band = 1;
@@ -71,10 +72,16 @@ static void update_csma_parameters() {
     }
 
     if (new_cw_band != cw.band) {
+        uint8_t previous_band = cw.band;
+
         cw.band = (uint8_t)(new_cw_band);
         cw.min  = (cw.band - 1) * CSMA_CW_PER_BAND_WINDOWS;
         cw.max  = (cw.band) * CSMA_CW_PER_BAND_WINDOWS - 1;
 
+        syslog(LOG_DEBUG,
+               "CSMA: contention band changed %u -> %u (airtime=%d%%, window=%u..%u)",
+               (unsigned int) previous_band, (unsigned int) cw.band, (int) airtime_pct,
+               (unsigned int) cw.min, (unsigned int) cw.max);
         rnode_send_stat_csma(&cw);
     }
 }
@@ -87,7 +94,7 @@ void csma_update_airtime() {
     uint16_t cb = current_airtime_bin();
     uint16_t pb = cb - 1;
 
-    if (cb - 1 < 0) {
+    if (cb == 0) {
         pb = AIRTIME_BINS - 1;
     }
 
@@ -116,6 +123,11 @@ void csma_update_airtime() {
 
     channel.longterm_channel_util = (float)longterm_channel_util_sum / (float)AIRTIME_BINS;
 
+    syslog(LOG_DEBUG,
+           "CSMA: airtime updated (bin=%u, current=%.4f, longterm=%.4f, channel=%.4f, longterm_channel=%.4f)",
+           (unsigned int) cb, (double) channel.airtime, (double) channel.longterm_airtime,
+           (double) channel.total_channel_util, (double) channel.longterm_channel_util);
+
     update_csma_parameters();
     rnode_send_stat_channel(&channel);
 }
@@ -130,6 +142,8 @@ void csma_add_airtime(uint32_t ms) {
 
     airtime_bins[cb] += ms;
     airtime_bins[nb] = 0;
+    syslog(LOG_DEBUG, "CSMA: added %u ms airtime to bin %u (total=%u ms)",
+           (unsigned int) ms, (unsigned int) cb, (unsigned int) airtime_bins[cb]);
 }
 
 uint32_t csma_get_cw() {
@@ -138,4 +152,5 @@ uint32_t csma_get_cw() {
 
 void csma_update_current_rssi() {
     channel.current_rssi = sx126x_current_rssi();
+    syslog(LOG_DEBUG, "CSMA: current RSSI=%d dBm", (int) channel.current_rssi);
 }

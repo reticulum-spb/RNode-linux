@@ -9,3 +9,6 @@ dio1: { port: 0, pin: 12 }
 rx_en: { port: 0, pin: 2 }
 tx_en: { port: 0, pin: 18 }
 tcp_port: 7633
+
+# Enable detailed runtime diagnostics, including packet payload hex dumps.
+debug: true

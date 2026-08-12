@@ -138,36 +138,85 @@ static uint64_t calibrate_time;
 
 /* * */
 
+static const char *command_name(uint8_t cmd) {
+    switch (cmd) {
+        case CMD_DATA:          return "data";
+        case CMD_FREQUENCY:     return "frequency";
+        case CMD_BANDWIDTH:     return "bandwidth";
+        case CMD_TXPOWER:       return "tx-power";
+        case CMD_SF:            return "spreading-factor";
+        case CMD_CR:            return "coding-rate";
+        case CMD_RADIO_STATE:   return "radio-state";
+        case CMD_DETECT:        return "detect";
+        case CMD_LEAVE:         return "leave";
+        case CMD_FW_VERSION:    return "firmware-version";
+        case CMD_PLATFORM:      return "platform";
+        case CMD_MCU:           return "mcu";
+        default:                return "unknown";
+    }
+}
+
+static uint32_t bandwidth_hz(bw_t bw) {
+    switch (bw) {
+        case BW_7800:   return 7800;
+        case BW_10400:  return 10400;
+        case BW_15600:  return 15600;
+        case BW_20800:  return 20800;
+        case BW_31250:  return 31250;
+        case BW_41700:  return 41700;
+        case BW_62500:  return 62500;
+        case BW_125000: return 125000;
+        case BW_250000: return 250000;
+        case BW_500000: return 500000;
+    }
+
+    return 0;
+}
+
 static void ans_detect(const uint8_t *param) {
     uint8_t ans[] = { CMD_DETECT, DETECT_RESP };
 
+    (void) param;
+    syslog(LOG_DEBUG, "RNode: responding to detection request");
     kiss_encode(ans, sizeof(ans));
 }
 
 static void ans_fw_version(const uint8_t *param) {
     uint8_t ans[] = { CMD_FW_VERSION, 1, 52 };
 
+    (void) param;
+    syslog(LOG_DEBUG, "RNode: reporting firmware version %u.%u",
+           (unsigned int) ans[1], (unsigned int) ans[2]);
     kiss_encode(ans, sizeof(ans));
 }
 
 static void ans_platform(const uint8_t *param) {
     uint8_t ans[] = { CMD_PLATFORM, 0x60 };
 
+    (void) param;
+    syslog(LOG_DEBUG, "RNode: reporting platform 0x%02X", (unsigned int) ans[1]);
     kiss_encode(ans, sizeof(ans));
 }
 
 static void ans_mcu(const uint8_t *param) {
     uint8_t ans[] = { CMD_MCU, 1, 1 };
 
+    (void) param;
+    syslog(LOG_DEBUG, "RNode: reporting MCU 0x%02X:0x%02X",
+           (unsigned int) ans[1], (unsigned int) ans[2]);
     kiss_encode(ans, sizeof(ans));
 }
 
 static void ans_frequency(const uint8_t *param) {
     uint32_t freq = (param[0] << 24) | (param[1] << 16) | (param[2] << 8) | param[3];
+    uint32_t requested_freq = freq;
 
     if (freq != 0) {
         current_freq = freq;
     }
+
+    syslog(LOG_DEBUG, "RNode: frequency request=%u Hz, active=%u Hz",
+           (unsigned int) requested_freq, (unsigned int) current_freq);
 
     uint8_t ans[] = { CMD_FREQUENCY, current_freq >> 24, current_freq >> 16, current_freq >> 8, current_freq };
 
@@ -176,6 +225,7 @@ static void ans_frequency(const uint8_t *param) {
 
 static void ans_bandwidth(const uint8_t *param) {
     uint32_t bw = (param[0] << 24) | (param[1] << 16) | (param[2] << 8) | param[3];
+    uint32_t requested_bw = bw;
 
     switch (bw) {
         case 7800:      current_bw = BW_7800;   break;
@@ -208,6 +258,8 @@ static void ans_bandwidth(const uint8_t *param) {
 
     uint8_t ans[] = { CMD_BANDWIDTH, bw >> 24, bw >> 16, bw >> 8, bw };
 
+    syslog(LOG_DEBUG, "RNode: bandwidth request=%u Hz, active=%u Hz",
+           (unsigned int) requested_bw, (unsigned int) bw);
     kiss_encode(ans, sizeof(ans));
 }
 
@@ -217,6 +269,9 @@ static void ans_txpower(const uint8_t *param) {
     if (db) {
         current_tx_power = db;
     }
+
+    syslog(LOG_DEBUG, "RNode: TX power request=%u dBm, active=%u dBm",
+           (unsigned int) db, (unsigned int) current_tx_power);
 
     uint8_t ans[] = { CMD_TXPOWER, current_tx_power };
 
@@ -230,6 +285,9 @@ static void ans_sf(const uint8_t *param) {
         current_sf = sf;
     }
 
+    syslog(LOG_DEBUG, "RNode: spreading factor request=%u, active=%u",
+           (unsigned int) sf, (unsigned int) current_sf);
+
     uint8_t ans[] = { CMD_SF, current_sf };
 
     kiss_encode(ans, sizeof(ans));
@@ -237,6 +295,7 @@ static void ans_sf(const uint8_t *param) {
 
 static void ans_cr(const uint8_t *param) {
     uint8_t cr = param[0];
+    uint8_t requested_cr = cr;
 
     switch (cr) {
         case 4: current_cr = CR_4_4; break;
@@ -259,10 +318,14 @@ static void ans_cr(const uint8_t *param) {
 
     uint8_t ans[] = { CMD_CR, cr };
 
+    syslog(LOG_DEBUG, "RNode: coding rate request=4/%u, active=4/%u",
+           (unsigned int) requested_cr, (unsigned int) cr);
     kiss_encode(ans, sizeof(ans));
 }
 
 static void ans_radio_state(const uint8_t *param) {
+    syslog(LOG_DEBUG, "RNode: radio state request=%u", (unsigned int) param[0]);
+
     if (param[0] == 1) {
         rnode_start();
         syslog(LOG_INFO, "Radio on");
@@ -276,7 +339,15 @@ static void ans_radio_state(const uint8_t *param) {
 /* * */
 
 void rnode_start() {
-    sx126x_begin();
+    syslog(LOG_DEBUG,
+           "Radio: starting with frequency=%u Hz, bandwidth=%u Hz, SF=%u, CR=4/%u, TX power=%u dBm",
+           (unsigned int) current_freq, (unsigned int) bandwidth_hz(current_bw),
+           (unsigned int) current_sf, (unsigned int) current_cr + 4,
+           (unsigned int) current_tx_power);
+
+    if (!sx126x_begin()) {
+        syslog(LOG_ERR, "Radio: SX126x initialization sequence failed");
+    }
 
     sx126x_set_dio3_txco_ctrl(DIO3_OUTPUT_1_8, TXCO_DELAY_10);
     sx126x_set_freq(current_freq);
@@ -295,14 +366,26 @@ void rnode_start() {
 
     queue_set_busy_timeout(header_ms * 3 / 2, data_ms * 3 / 2);
     calibrate_time = get_time() / 1000 + CALIBRATE_PERIOD;
+    syslog(LOG_DEBUG,
+           "Radio: receive mode enabled; header timeout=%u ms, data timeout=%u ms, next calibration=%llu s",
+           (unsigned int) (header_ms * 3 / 2), (unsigned int) (data_ms * 3 / 2),
+           (unsigned long long) calibrate_time);
     syslog(LOG_INFO, "Radio ready");
 }
 
 void rnode_from_channel(const uint8_t *buf, size_t len) {
+    if (len == 0) {
+        syslog(LOG_WARNING, "RNode: received an empty command frame");
+        return;
+    }
+
     uint8_t cmd = buf[0];
 
     buf++;
     len--;
+
+    syslog(LOG_DEBUG, "RNode: command=%s (0x%02X), payload=%zu bytes",
+           command_name(cmd), (unsigned int) cmd, len);
 
     switch (cmd) {
         case CMD_DETECT:
@@ -362,6 +445,10 @@ void rnode_signal_stat(uint8_t rssi, int8_t snr, uint8_t signal_rssi) {
     uint8_t ans_rssi[] = { CMD_STAT_RSSI, 157 - rssi};
     uint8_t ans_snr[] = { CMD_STAT_SNR, snr };
 
+    syslog(LOG_DEBUG,
+           "Radio: packet signal raw_rssi=%u raw_snr=%d raw_signal_rssi=%u, reported_rssi=%u",
+           (unsigned int) rssi, (int) snr, (unsigned int) signal_rssi,
+           (unsigned int) ans_rssi[1]);
     kiss_encode(ans_rssi, sizeof(ans_rssi));
     kiss_encode(ans_snr, sizeof(ans_snr));
 }
@@ -378,6 +465,11 @@ void rnode_from_air(const uint8_t *buf, size_t len) {
     /* We read the 1-byte header and extract    */
     /* packet sequence number and split flags   */
 
+    if (len == 0) {
+        syslog(LOG_WARNING, "Radio: received an empty air packet");
+        return;
+    }
+
     uint8_t header = *buf;
     bool    split = header & FLAG_SPLIT;
     uint8_t sequence = header >> 4;
@@ -385,6 +477,10 @@ void rnode_from_air(const uint8_t *buf, size_t len) {
 
     buf++;
     len--;
+
+    syslog(LOG_DEBUG, "Radio: RX fragment sequence=%u, split=%s, payload=%zu bytes",
+           (unsigned int) sequence, split ? "yes" : "no", len);
+    log_debug_buffer("Radio RX fragment payload", buf, len);
 
     if (split) {
         if (seq == SEQ_UNSET) {
@@ -395,6 +491,8 @@ void rnode_from_air(const uint8_t *buf, size_t len) {
             len_in = 0;
             append_buf(buf, len);
             seq = sequence;
+            syslog(LOG_DEBUG, "Radio: buffered first split fragment sequence=%u (%zu bytes)",
+                   (unsigned int) seq, len_in);
         } else if (seq == sequence) {
             /* This is the second part of a split   */
             /* packet, so we add it to the buffer   */
@@ -403,6 +501,8 @@ void rnode_from_air(const uint8_t *buf, size_t len) {
             append_buf(buf, len);
             seq = SEQ_UNSET;
             ready = true;
+            syslog(LOG_DEBUG, "Radio: completed split packet sequence=%u (%zu bytes)",
+                   (unsigned int) sequence, len_in);
         } else {
             /* This split packet does not carry the */
             /* same sequence id, so we must assume  */
@@ -412,6 +512,9 @@ void rnode_from_air(const uint8_t *buf, size_t len) {
             len_in = 0;
             append_buf(buf, len);
             seq = sequence;
+            syslog(LOG_DEBUG,
+                   "Radio: replaced incomplete split packet with sequence=%u (%zu bytes)",
+                   (unsigned int) seq, len_in);
         }
     } else {
         /* This is not a split packet, so we    */
@@ -424,6 +527,7 @@ void rnode_from_air(const uint8_t *buf, size_t len) {
 
             len_in = 0;
             seq = SEQ_UNSET;
+            syslog(LOG_DEBUG, "Radio: discarded incomplete split packet");
         }
 
         append_buf(buf, len);
@@ -435,6 +539,8 @@ void rnode_from_air(const uint8_t *buf, size_t len) {
 
         buf_kiss[0] = CMD_DATA;
         memcpy(&buf_kiss[1], buf_in, len_in);
+        syslog(LOG_DEBUG, "Radio: forwarding reassembled packet to TCP (%zu bytes)", len_in);
+        log_debug_buffer("Radio RX packet payload", buf_in, len_in);
         kiss_encode(buf_kiss, len_in + 1);
 
         len_in = 0;
@@ -442,7 +548,10 @@ void rnode_from_air(const uint8_t *buf, size_t len) {
 }
 
 static void tx_buf(const uint8_t *buf, size_t len, uint8_t flag) {
-    syslog(LOG_INFO, "TX buf (%i bytes)", len);
+    syslog(LOG_INFO, "TX buf (%zu bytes)", len);
+    syslog(LOG_DEBUG, "Radio: TX fragment sequence=%u, split=%s, payload=%zu bytes",
+           (unsigned int) (seq_tx >> 4), flag & FLAG_SPLIT ? "yes" : "no", len);
+    log_debug_buffer("Radio TX fragment payload", buf, len);
 
     uint8_t buf_air[len + HEADER_L];
 
@@ -459,6 +568,9 @@ uint32_t rnode_to_air(const uint8_t *buf, size_t len) {
     uint32_t air_time;
 
     seq_tx = random() & 0xF0;
+    syslog(LOG_DEBUG, "Radio: preparing %zu-byte packet for TX with sequence=%u",
+           len, (unsigned int) (seq_tx >> 4));
+    log_debug_buffer("Radio TX packet payload", buf, len);
 
     if (len <= DATA_MTU) {
         /* Everything fit into one packet */
@@ -467,6 +579,8 @@ uint32_t rnode_to_air(const uint8_t *buf, size_t len) {
         len_tx = 0;
 
         air_time = sx126x_air_time(len, NULL, NULL);
+        syslog(LOG_DEBUG, "Radio: packet fits one fragment; estimated airtime=%u ms",
+               (unsigned int) air_time);
     } else {
         /* It didn't fit. Save tail... */
 
@@ -478,6 +592,9 @@ uint32_t rnode_to_air(const uint8_t *buf, size_t len) {
 
         tx_buf(buf, DATA_MTU, FLAG_SPLIT);
         air_time += sx126x_air_time(DATA_MTU, NULL, NULL);
+        syslog(LOG_DEBUG,
+               "Radio: packet split into %u-byte and %zu-byte fragments; estimated airtime=%u ms",
+               (unsigned int) DATA_MTU, len_tx, (unsigned int) air_time);
     }
 
     csma_add_airtime(air_time);
@@ -489,6 +606,7 @@ void rnode_tx_done() {
     if (len_tx) {
         /* There is an unsent tail, sending it */
 
+        syslog(LOG_DEBUG, "Radio: first TX fragment complete; sending %zu-byte tail", len_tx);
         tx_buf(buf_tx, len_tx, FLAG_SPLIT);
         len_tx = 0;
     } else {
@@ -496,9 +614,12 @@ void rnode_tx_done() {
 
         if (now > calibrate_time) {
             syslog(LOG_INFO, "Calibrate");
+            syslog(LOG_DEBUG, "Radio: periodic calibration due at monotonic time %llu s",
+                   (unsigned long long) now);
             calibrate_time = now + CALIBRATE_PERIOD;
             sx126x_recalibrate();
         }
+        syslog(LOG_DEBUG, "Radio: TX complete; returning to continuous RX");
         sx126x_request(RX_CONTINUOUS);
     }
 }
@@ -513,8 +634,12 @@ void rnode_rx_done(uint16_t len) {
         sx126x_packet_signal_raw(&rssi, &snr, &signal_rssi);
         sx126x_read(buf, len);
 
+        syslog(LOG_DEBUG, "Radio: read %u-byte packet from SX126x FIFO", (unsigned int) len);
+
         rnode_signal_stat(rssi, snr, signal_rssi);
         rnode_from_air(buf, len);
+    } else {
+        syslog(LOG_DEBUG, "Radio: RX-done callback reported an empty FIFO");
     }
 }
 

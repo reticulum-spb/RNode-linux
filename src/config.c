@@ -25,6 +25,7 @@ const cyaml_schema_field_t config_fields_schema[] = {
     CYAML_FIELD_MAPPING("rx_en",        CYAML_FLAG_DEFAULT, config_t, rx_en, gpio_fields_schema),
     CYAML_FIELD_MAPPING("tx_en",        CYAML_FLAG_DEFAULT, config_t, tx_en, gpio_fields_schema),
     CYAML_FIELD_UINT("tcp_port",        CYAML_FLAG_DEFAULT, config_t, tcp_port),
+    CYAML_FIELD_BOOL("debug",           CYAML_FLAG_OPTIONAL, config_t, debug),
     CYAML_FIELD_END
 };
 
@@ -46,7 +47,7 @@ bool config_load(const char *filename) {
     err = cyaml_load_file(filename, &cyaml_config, &config_schema, (void **) &config, NULL);
 
     if (err != CYAML_OK) {
-        syslog(LOG_ERR, "%s", cyaml_strerror(err));
+        syslog(LOG_ERR, "Unable to load configuration '%s': %s", filename, cyaml_strerror(err));
         return false;
     }
 
