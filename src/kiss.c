@@ -21,7 +21,11 @@ static size_t   len_in = 0;
 static bool     sync = false;
 static bool     escape = false;
 
-static uint8_t  buf_out[MTU];
+void kiss_reset(void) {
+    len_in = 0;
+    sync = false;
+    escape = false;
+}
 
 void kiss_decode(const uint8_t *buf, size_t len) {
     for (size_t i = 0; i < len; i++) {
@@ -33,6 +37,7 @@ void kiss_decode(const uint8_t *buf, size_t len) {
             }
             len_in = 0;
             sync = true;
+            escape = false;
         } else if (sync) {
             if (byte == FESC) {
                 escape = true;
@@ -46,22 +51,22 @@ void kiss_decode(const uint8_t *buf, size_t len) {
                     }
                     escape = false;
                 }
-                buf_in[len_in] = byte;
-                len_in++;
-
                 if (len_in >= sizeof(buf_in)) {
-                    len_in = 0;
-                    escape = false;
-                    sync = false;
-
-                    return;
+                    kiss_reset();
+                    continue;
                 }
+                buf_in[len_in++] = byte;
             }
         }
     }
 }
 
 void kiss_encode(const uint8_t *buf, size_t len) {
+    if (len > MTU) {
+        return;
+    }
+
+    uint8_t buf_out[2 * MTU + 2];
     size_t index = 0;
 
     buf_out[index] = FEND;

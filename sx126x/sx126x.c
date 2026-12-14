@@ -120,7 +120,7 @@ static float                symbol_rate;
 static float                symbol_time_ms;
 static uint32_t             bitrate;
 
-static state_t              state = SX126X_IDLE;
+static _Atomic state_t      state = SX126X_IDLE;
 
 static sx126x_rx_done_callback_t    rx_done_callback = NULL;
 static sx126x_tx_done_callback_t    tx_done_callback = NULL;
@@ -398,7 +398,7 @@ static void get_packet_status(uint8_t *rssi, int8_t *snr, uint8_t *signal_rssi) 
     *signal_rssi = ans[3];
 }
 
-static int8_t get_current_rssi() {
+static uint8_t get_current_rssi(void) {
     uint8_t msg[] = { 0x15 };
     uint8_t ans[] = { 0 };
 
@@ -912,11 +912,9 @@ void sx126x_packet_signal_raw(uint8_t *rssi, int8_t *snr, uint8_t *signal_rssi) 
 }
 
 int8_t sx126x_current_rssi() {
-    int8_t rssi;
-
     wait_on_busy();
 
-    return -get_current_rssi(&rssi) / 2;
+    return -get_current_rssi() / 2;
 }
 
 uint32_t sx126x_air_time(uint16_t len, uint32_t *preamble_ms, uint32_t *data_ms) {

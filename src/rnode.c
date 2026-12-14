@@ -163,7 +163,7 @@ static void ans_mcu(const uint8_t *param) {
 }
 
 static void ans_frequency(const uint8_t *param) {
-    uint32_t freq = (param[0] << 24) | (param[1] << 16) | (param[2] << 8) | param[3];
+    uint32_t freq = ((uint32_t)param[0] << 24) | (param[1] << 16) | (param[2] << 8) | param[3];
 
     if (freq != 0) {
         current_freq = freq;
@@ -175,7 +175,7 @@ static void ans_frequency(const uint8_t *param) {
 }
 
 static void ans_bandwidth(const uint8_t *param) {
-    uint32_t bw = (param[0] << 24) | (param[1] << 16) | (param[2] << 8) | param[3];
+    uint32_t bw = ((uint32_t)param[0] << 24) | (param[1] << 16) | (param[2] << 8) | param[3];
 
     switch (bw) {
         case 7800:      current_bw = BW_7800;   break;
@@ -299,6 +299,10 @@ void rnode_start() {
 }
 
 void rnode_from_channel(const uint8_t *buf, size_t len) {
+    if (len == 0) {
+        return;
+    }
+
     uint8_t cmd = buf[0];
 
     buf++;
@@ -322,31 +326,33 @@ void rnode_from_channel(const uint8_t *buf, size_t len) {
             break;
 
         case CMD_FREQUENCY:
-            ans_frequency(buf);
+            if (len >= 4) ans_frequency(buf);
             break;
 
         case CMD_BANDWIDTH:
-            ans_bandwidth(buf);
+            if (len >= 4) ans_bandwidth(buf);
             break;
 
         case CMD_TXPOWER:
-            ans_txpower(buf);
+            if (len >= 1) ans_txpower(buf);
             break;
 
         case CMD_SF:
-            ans_sf(buf);
+            if (len >= 1) ans_sf(buf);
             break;
 
         case CMD_CR:
-            ans_cr(buf);
+            if (len >= 1) ans_cr(buf);
             break;
 
         case CMD_RADIO_STATE:
-            ans_radio_state(buf);
+            if (len >= 1) ans_radio_state(buf);
             break;
 
         case CMD_DATA:
-            queue_push(buf, len);
+            if (len > 0 && len <= 2 * DATA_MTU) {
+                queue_push(buf, len);
+            }
             break;
 
         case CMD_LEAVE:
@@ -442,7 +448,7 @@ void rnode_from_air(const uint8_t *buf, size_t len) {
 }
 
 static void tx_buf(const uint8_t *buf, size_t len, uint8_t flag) {
-    syslog(LOG_INFO, "TX buf (%i bytes)", len);
+    syslog(LOG_INFO, "TX buf (%zu bytes)", len);
 
     uint8_t buf_air[len + HEADER_L];
 
@@ -504,9 +510,8 @@ void rnode_tx_done() {
 }
 
 void rnode_rx_done(uint16_t len) {
-    uint8_t buf[len];
-
-    if (len > 0) {
+    if (len > 0 && len <= SINGLE_MTU) {
+        uint8_t buf[len];
         uint8_t rssi, signal_rssi;
         int8_t snr;
 

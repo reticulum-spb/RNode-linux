@@ -36,37 +36,25 @@ static uint64_t         tx_disabled;
 static uint64_t         tx_wait_timeout;
 static uint64_t         rssi_delay;
 
-static bool send_packet() {
-    bool res = false;
+static item_t *pop_locked(void) {
+    item_t *item = head;
 
-    if (head != NULL) {
-        pthread_mutex_lock(&mux);
-
-        item_t *item = head;
-
-        pthread_mutex_unlock(&mux);
-
-        syslog(LOG_INFO, "Queue: pop to air (%i)", item->len);
-        tx_wait_timeout = get_time() + rnode_to_air(item->data, item->len) * 2;
-
-        pthread_mutex_lock(&mux);
-
-        if (head == tail) {
-            head = tail  = NULL;
-        } else {
-            head = head->next;
+    if (item) {
+        head = item->next;
+        if (!head) {
+            tail = NULL;
         }
-
-        free(item->data);
-        free(item);
-
-        res = true;
-
-        pthread_mutex_unlock(&mux);
-        csma_update_airtime();
     }
 
-    return res;
+    return item;
+}
+
+static void send_packet(item_t *item) {
+    syslog(LOG_INFO, "Queue: pop to air (%zu)", item->len);
+    tx_wait_timeout = get_time() + rnode_to_air(item->data, item->len) * 2;
+    free(item->data);
+    free(item);
+    csma_update_airtime();
 }
 
 static void * queue_worker(void *p) {
@@ -77,22 +65,28 @@ static void * queue_worker(void *p) {
         uint64_t now = get_time();
 
         if (sx126x_get_state() != SX126X_TX) {
-            if (tx_enable) {
-                if (now >= tx_delay) {
-                    uint32_t delay = csma_get_cw();
+            item_t *item = NULL;
+            bool update_rssi = false;
 
-                    send_packet();
-                    tx_delay = now + delay;
-                } else if (now > rssi_delay) {
-                    rssi_delay = now + 1000;
-
-                    csma_update_current_rssi();
-                }
-            } else {
+            pthread_mutex_lock(&mux);
+            if (!tx_enable) {
                 if (now >= tx_disabled) {
-                    syslog(LOG_WARNING, "TX disabled to long!");
+                    syslog(LOG_WARNING, "TX disabled too long!");
                     tx_enable = true;
                 }
+            } else if (now >= tx_delay) {
+                tx_delay = now + csma_get_cw();
+                item = pop_locked();
+            } else if (now > rssi_delay) {
+                rssi_delay = now + 1000;
+                update_rssi = true;
+            }
+            pthread_mutex_unlock(&mux);
+
+            if (item) {
+                send_packet(item);
+            } else if (update_rssi) {
+                csma_update_current_rssi();
             }
         } else if (now > tx_wait_timeout) {
             syslog(LOG_WARNING, "TX wait timeout! Radio restart");
@@ -113,17 +107,29 @@ void queue_init() {
 }
 
 void queue_set_busy_timeout(uint32_t header_ms, uint32_t data_ms) {
+    pthread_mutex_lock(&mux);
     tx_header_timeout = header_ms;
     tx_data_timeout = data_ms;
+    pthread_mutex_unlock(&mux);
 }
 
 void queue_push(const uint8_t *buf, size_t len) {
-    syslog(LOG_INFO, "Queue: push (%i bytes)", len);
+    syslog(LOG_INFO, "Queue: push (%zu bytes)", len);
 
     item_t *item = malloc(sizeof(item_t));
+    if (!item) {
+        syslog(LOG_ERR, "Queue: allocation failed");
+        return;
+    }
 
     item->data = malloc(len);
+    if (!item->data) {
+        free(item);
+        syslog(LOG_ERR, "Queue: allocation failed");
+        return;
+    }
     item->len = len;
+    item->next = NULL;
 
     memcpy(item->data, buf, len);
 
@@ -142,15 +148,17 @@ void queue_push(const uint8_t *buf, size_t len) {
 void queue_medium_state(cause_medium_t cause) {
     uint64_t    now = get_time();
 
+    pthread_mutex_lock(&mux);
     switch(cause) {
         case CAUSE_INIT:
         case CAUSE_TX_DONE:
-            tx_enable = free;
+            tx_enable = true;
             tx_delay = now;
+            break;
 
         case CAUSE_RX_DONE:
         case CAUSE_HEADER_ERR:
-            tx_enable = free;
+            tx_enable = true;
             tx_delay = now + csma_get_cw();
             break;
 
@@ -164,4 +172,5 @@ void queue_medium_state(cause_medium_t cause) {
             tx_disabled = now + tx_data_timeout;
             break;
     }
+    pthread_mutex_unlock(&mux);
 }

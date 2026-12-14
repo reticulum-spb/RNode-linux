@@ -11,5 +11,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
+void kiss_reset(void);
 void kiss_decode(const uint8_t *buf, size_t len);
 void kiss_encode(const uint8_t *buf, size_t len);

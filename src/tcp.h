@@ -8,8 +8,9 @@
 
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 
 void tcp_init(uint32_t port);
-void tcp_read();
-void tcp_send(char *buf, size_t len);
+void tcp_read(void);
+void tcp_send(const uint8_t *buf, size_t len);

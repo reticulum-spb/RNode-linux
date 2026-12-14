@@ -18,7 +18,6 @@
 #define CSMA_SLOT_MIN_MS            24
 #define CSMA_BAND_1_MAX_AIRTIME     7
 #define CSMA_BAND_N_MIN_AIRTIME     85
-#define CSMA_CW_PER_BAND_WINDOWS    15
 #define CSMA_CW_BANDS               4
 
 #define AIRTIME_LONGTERM            3600
@@ -35,11 +34,7 @@ static csma_channel_t   channel = {
     .longterm_channel_util = 0.0
 };
 
-static csma_cw_t        cw = {
-    .band =  1,
-    .min = 0,
-    .max = CSMA_CW_PER_BAND_WINDOWS
-};
+static _Atomic uint8_t  cw_band = 1;
 
 static uint16_t         airtime_bins[AIRTIME_BINS];
 static float            longterm_bins[AIRTIME_BINS];
@@ -54,9 +49,18 @@ static long map(long x, long in_min, long in_max, long out_min, long out_max) {
     return (delta * rise) / run + out_min;
 }
 
+static csma_cw_t current_window(void) {
+    uint8_t band = cw_band;
+    return (csma_cw_t) {
+        .band = band,
+        .min = (band - 1) * CSMA_CW_PER_BAND_WINDOWS,
+        .max = band * CSMA_CW_PER_BAND_WINDOWS - 1
+    };
+}
+
 static void update_csma_parameters() {
     int32_t airtime_pct = channel.airtime * 100;
-    int32_t new_cw_band = cw.band;
+    int32_t new_cw_band;
 
     if (airtime_pct <= CSMA_BAND_1_MAX_AIRTIME) {
         new_cw_band = 1;
@@ -70,11 +74,9 @@ static void update_csma_parameters() {
         new_cw_band = CSMA_CW_BANDS;
     }
 
-    if (new_cw_band != cw.band) {
-        cw.band = (uint8_t)(new_cw_band);
-        cw.min  = (cw.band - 1) * CSMA_CW_PER_BAND_WINDOWS;
-        cw.max  = (cw.band) * CSMA_CW_PER_BAND_WINDOWS - 1;
-
+    if (new_cw_band != cw_band) {
+        cw_band = (uint8_t)new_cw_band;
+        csma_cw_t cw = current_window();
         rnode_send_stat_csma(&cw);
     }
 }
@@ -133,7 +135,8 @@ void csma_add_airtime(uint32_t ms) {
 }
 
 uint32_t csma_get_cw() {
-    return random() % (cw.max - cw.min) + cw.min * csma_slot_ms;
+    csma_cw_t cw = current_window();
+    return (cw.min + random() % (cw.max - cw.min + 1)) * csma_slot_ms;
 }
 
 void csma_update_current_rssi() {
