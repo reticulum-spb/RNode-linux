@@ -8,7 +8,6 @@
 
 #pragma once
 
-#include <stddef.h>
 #include <stdint.h>
 
 typedef struct {
@@ -26,7 +25,6 @@ typedef struct {
     int32_t noise_floor;
 } csma_channel_t;
 
-void csma_update_airtime();
-void csma_update_current_rssi();
-void csma_add_airtime(uint32_t ms);
-uint32_t csma_get_cw();
+void csma_record_airtime(uint32_t airtime_ms);
+void csma_update_current_rssi(void);
+uint32_t csma_backoff_ms(void);

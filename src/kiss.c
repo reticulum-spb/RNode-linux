@@ -6,88 +6,78 @@
  *  Copyright (c) 2025 Belousov Oleg aka R1CBU
  */
 
-#include <stdbool.h>
 #include "kiss.h"
 #include "rnode.h"
 #include "tcp.h"
 
-#define FEND                0xC0
-#define FESC                0xDB
-#define TFEND               0xDC
-#define TFESC               0xDD
+#define FEND    0xC0
+#define FESC    0xDB
+#define TFEND   0xDC
+#define TFESC   0xDD
 
-static uint8_t  buf_in[MTU];
-static size_t   len_in = 0;
-static bool     sync = false;
-static bool     escape = false;
-
-void kiss_reset(void) {
-    len_in = 0;
-    sync = false;
-    escape = false;
-}
-
-void kiss_decode(const uint8_t *buf, size_t len) {
+void kiss_decode(kiss_decoder_t *decoder, const uint8_t *buf, size_t len) {
     for (size_t i = 0; i < len; i++) {
         uint8_t byte = buf[i];
 
         if (byte == FEND) {
-            if (sync && len_in > 0) {
-                rnode_from_channel(buf_in, len_in);
+            if (decoder->len) {
+                rnode_command(decoder->buf[0], decoder->buf + 1, decoder->len - 1);
             }
-            len_in = 0;
-            sync = true;
-            escape = false;
-        } else if (sync) {
-            if (byte == FESC) {
-                escape = true;
-            } else {
-                if (escape) {
-                    if (byte == TFEND) {
-                        byte = FEND;
-                    }
-                    if (byte == TFESC) {
-                        byte = FESC;
-                    }
-                    escape = false;
-                }
-                if (len_in >= sizeof(buf_in)) {
-                    kiss_reset();
-                    continue;
-                }
-                buf_in[len_in++] = byte;
-            }
+            decoder->len = 0;
+            decoder->state = KISS_FRAME;
+            continue;
         }
+        if (decoder->state == KISS_WAIT) {
+            continue;
+        }
+        if (byte == FESC) {
+            decoder->state = KISS_ESCAPE;
+            continue;
+        }
+        if (decoder->state == KISS_ESCAPE) {
+            if (byte == TFEND) byte = FEND;
+            if (byte == TFESC) byte = FESC;
+            decoder->state = KISS_FRAME;
+        }
+
+        if (decoder->len == sizeof(decoder->buf)) {
+            decoder->len = 0;
+            decoder->state = KISS_WAIT;
+            continue;
+        }
+        decoder->buf[decoder->len++] = byte;
     }
 }
 
-void kiss_encode(const uint8_t *buf, size_t len) {
-    if (len > MTU) {
+static uint8_t *put_byte(uint8_t *out, uint8_t byte) {
+    if (byte == FEND || byte == FESC) {
+        *out++ = FESC;
+        byte = byte == FEND ? TFEND : TFESC;
+    }
+    *out++ = byte;
+    return out;
+}
+
+void kiss_send(uint8_t cmd, const uint8_t *data, size_t len) {
+    if (len >= KISS_MTU) {
         return;
     }
 
-    uint8_t buf_out[2 * MTU + 2];
-    size_t index = 0;
-
-    buf_out[index] = FEND;
-    index++;
-
+    uint8_t frame[2 * KISS_MTU + 2];
+    frame[0] = FEND;
+    uint8_t *out = put_byte(frame + 1, cmd);
     for (size_t i = 0; i < len; i++) {
-        uint8_t x = buf[i];
-
-        if (x == FEND) {
-            buf_out[index] = FESC;      index++;
-            buf_out[index] = TFEND;     index++;
-        } else if (x == FESC) {
-            buf_out[index] = FESC;      index++;
-            buf_out[index] = TFESC;     index++;
-        } else {
-            buf_out[index] = x;         index++;
-        }
+        out = put_byte(out, data[i]);
     }
+    *out++ = FEND;
+    tcp_send(frame, out - frame);
+}
 
-    buf_out[index] = FEND;
-    index++;
+void kiss_send_u8(uint8_t cmd, uint8_t value) {
+    kiss_send(cmd, &value, sizeof(value));
+}
 
-    tcp_send(buf_out, index);
+void kiss_send_u32(uint8_t cmd, uint32_t value) {
+    uint8_t data[] = { value >> 24, value >> 16, value >> 8, value };
+    kiss_send(cmd, data, sizeof(data));
 }

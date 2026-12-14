@@ -99,6 +99,16 @@ typedef void (*sx126x_tx_done_callback_t)(void);
 typedef void (*sx126x_medium_callback_t)(cause_medium_t cause);
 typedef void (*sx126x_timeout_callback_t)(void);
 
+typedef struct {
+    sx126x_rx_done_callback_t rx_done;
+    sx126x_tx_done_callback_t tx_done;
+    sx126x_medium_callback_t medium;
+    sx126x_timeout_callback_t timeout;
+} sx126x_callbacks_t;
+
+bool sx126x_bw_from_hz(uint32_t hz, bw_t *bw);
+uint32_t sx126x_bw_hz(bw_t bw);
+
 bool sx126x_init_spi(const char *spidev, uint8_t cs_port, uint8_t cs_pin);
 bool sx126x_init_rst(uint8_t port, uint8_t pin);
 bool sx126x_init_busy(uint8_t port, uint8_t pin);
@@ -106,12 +116,9 @@ bool sx126x_init_dio1(uint8_t port, uint8_t pin);
 bool sx126x_init_tx_en(uint8_t port, uint8_t pin);
 bool sx126x_init_rx_en(uint8_t port, uint8_t pin);
 
-void sx126x_set_rx_done_callback(sx126x_rx_done_callback_t callback);
-void sx126x_set_tx_done_callback(sx126x_tx_done_callback_t callback);
-void sx126x_set_medium_callback(sx126x_medium_callback_t callback);
-void sx126x_set_timeout_callback(sx126x_timeout_callback_t callback);
+void sx126x_set_callbacks(sx126x_callbacks_t callbacks);
 
-bool sx126x_begin();
+bool sx126x_begin(void);
 
 void sx126x_set_dio3_txco_ctrl(uint8_t voltage, uint16_t delay);
 void sx126x_set_freq(uint64_t x);
@@ -120,20 +127,20 @@ void sx126x_set_lora_modulation(uint8_t sf, bw_t bw, cr_t cr, ldro_t ldro);
 void sx126x_set_lora_packet(header_type_t header_type, uint8_t preamble_len, uint8_t payload_len, crc_t crc);
 void sx126x_set_sync_word(uint16_t x);
 
-void sx126x_begin_packet();
+void sx126x_begin_packet(void);
 void sx126x_write(const uint8_t *buf, uint8_t len);
-void sx126x_end_packet();
+void sx126x_end_packet(void);
 
 void sx126x_request(uint32_t timeout);
-uint8_t sx126x_available();
+uint8_t sx126x_available(void);
 void sx126x_read(uint8_t *buf, uint16_t len);
 void sx126x_packet_signal(float *rssi, float *snr, float *signal_rssi);
 void sx126x_packet_signal_raw(uint8_t *rssi, int8_t *snr, uint8_t *signal_rssi);
 
 uint32_t sx126x_air_time(uint16_t len, uint32_t *preamble_ms, uint32_t *data_ms);
 
-int8_t sx126x_current_rssi();
-state_t sx126x_get_state();
-status_mode_t sx126x_get_status_mode();
+int8_t sx126x_current_rssi(void);
+state_t sx126x_get_state(void);
+status_mode_t sx126x_get_status_mode(void);
 
-void sx126x_recalibrate();
+void sx126x_recalibrate(void);

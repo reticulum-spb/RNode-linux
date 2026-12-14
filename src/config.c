@@ -6,17 +6,18 @@
  *  Copyright (c) 2025 Belousov Oleg aka R1CBU
  */
 
+#include <stddef.h>
 #include <cyaml/cyaml.h>
 #include <syslog.h>
 #include "config.h"
 
-const cyaml_schema_field_t gpio_fields_schema[] = {
+static const cyaml_schema_field_t gpio_fields_schema[] = {
     CYAML_FIELD_UINT("port",            CYAML_FLAG_DEFAULT, config_gpio_t, port),
     CYAML_FIELD_UINT("pin",             CYAML_FLAG_DEFAULT, config_gpio_t, pin),
     CYAML_FIELD_END
 };
 
-const cyaml_schema_field_t config_fields_schema[] = {
+static const cyaml_schema_field_t config_fields_schema[] = {
     CYAML_FIELD_STRING_PTR("spi",       CYAML_FLAG_POINTER,  config_t, spi, 0, CYAML_UNLIMITED),
     CYAML_FIELD_MAPPING("cs",           CYAML_FLAG_DEFAULT, config_t, cs, gpio_fields_schema),
     CYAML_FIELD_MAPPING("rst",          CYAML_FLAG_DEFAULT, config_t, rst, gpio_fields_schema),
@@ -38,17 +39,18 @@ static const cyaml_config_t cyaml_config = {
     .log_level = CYAML_LOG_WARNING,
 };
 
-config_t *config;
-
-bool config_load(const char *filename) {
-    cyaml_err_t err;
-
-    err = cyaml_load_file(filename, &cyaml_config, &config_schema, (void **) &config, NULL);
+config_t *config_load(const char *filename) {
+    void *config = NULL;
+    cyaml_err_t err = cyaml_load_file(filename, &cyaml_config, &config_schema, &config, NULL);
 
     if (err != CYAML_OK) {
         syslog(LOG_ERR, "%s", cyaml_strerror(err));
-        return false;
+        return NULL;
     }
 
-    return true;
+    return config;
+}
+
+void config_free(config_t *config) {
+    cyaml_free(&cyaml_config, &config_schema, config, 0);
 }

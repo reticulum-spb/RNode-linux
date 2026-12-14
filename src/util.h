@@ -1,5 +1,5 @@
-#include <stdint.h>
-#include <stddef.h>
+#pragma once
 
-void dump(char *label, const uint8_t *buf, size_t len);
-uint64_t get_time();
+#include <stdint.h>
+
+uint64_t monotonic_ms(void);

@@ -1,3 +1,3 @@
-target_sources(${PROJECT_NAME} PUBLIC
-    main.c tcp.c util.c kiss.c rnode.c queue.c csma.c config.c
+target_sources(${PROJECT_NAME} PRIVATE
+    main.c config.c tcp.c kiss.c rnode.c packet.c queue.c csma.c util.c
 )

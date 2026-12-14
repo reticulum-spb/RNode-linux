@@ -18,7 +18,6 @@
 
 #include "tcp.h"
 #include "kiss.h"
-#include "rnode.h"
 
 static int server_fd;
 static int client_fd = -1;
@@ -51,11 +50,12 @@ void tcp_init(uint32_t port) {
         exit(EXIT_FAILURE);
     }
 
-    syslog(LOG_INFO, "TCP listening on port %d", port);
+    syslog(LOG_INFO, "TCP listening on port %u", port);
 }
 
 void tcp_read(void) {
-    uint8_t buf_in[MTU];
+    uint8_t buf_in[KISS_MTU];
+    kiss_decoder_t decoder = {0};
     int fd;
 
     do {
@@ -66,7 +66,6 @@ void tcp_read(void) {
         exit(EXIT_FAILURE);
     }
 
-    kiss_reset();
     pthread_mutex_lock(&send_lock);
     client_fd = fd;
     pthread_mutex_unlock(&send_lock);
@@ -81,7 +80,7 @@ void tcp_read(void) {
             break;
         }
 
-        kiss_decode(buf_in, res);
+        kiss_decode(&decoder, buf_in, res);
     }
 
     /* Wake a blocked sender before waiting for the lock. */

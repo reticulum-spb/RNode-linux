@@ -8,9 +8,7 @@
 
 #pragma once
 
-#include <stddef.h>
 #include <stdint.h>
-#include <stdbool.h>
 
 typedef struct {
     uint8_t     port;
@@ -28,6 +26,5 @@ typedef struct {
     uint32_t        tcp_port;
 } config_t;
 
-bool config_load(const char *filename);
-
-extern config_t *config;
+config_t *config_load(const char *filename);
+void config_free(config_t *config);

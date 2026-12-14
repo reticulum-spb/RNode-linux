@@ -7,15 +7,13 @@
  */
 
 #include <stdlib.h>
-#include <stdio.h>
 #include "csma.h"
 #include "sx126x.h"
 #include "util.h"
 #include "rnode.h"
 
 #define CSMA_CW_PER_BAND_WINDOWS    15
-#define CSMA_SLOT_MAX_MS            100
-#define CSMA_SLOT_MIN_MS            24
+#define CSMA_SLOT_MS                24
 #define CSMA_BAND_1_MAX_AIRTIME     7
 #define CSMA_BAND_N_MIN_AIRTIME     85
 #define CSMA_CW_BANDS               4
@@ -26,20 +24,11 @@
 #define STATUS_INTERVAL_MS          3
 #define DCD_SAMPLES                 2500
 #define AIRTIME_BINLEN_MS           (STATUS_INTERVAL_MS * DCD_SAMPLES)
-#define AIRTIME_BINS                ((AIRTIME_LONGTERM * 1000) / AIRTIME_BINLEN_MS)
+#define AIRTIME_BINS                (AIRTIME_LONGTERM_MS / AIRTIME_BINLEN_MS)
 
-static csma_channel_t   channel = {
-    .airtime = 0.0,
-    .longterm_airtime = 0.0,
-    .longterm_channel_util = 0.0
-};
-
+static csma_channel_t   channel;
 static _Atomic uint8_t  cw_band = 1;
-
 static uint16_t         airtime_bins[AIRTIME_BINS];
-static float            longterm_bins[AIRTIME_BINS];
-
-static int32_t          csma_slot_ms = CSMA_SLOT_MIN_MS;
 
 static long map(long x, long in_min, long in_max, long out_min, long out_max) {
     const long run = in_max - in_min;
@@ -58,7 +47,7 @@ static csma_cw_t current_window(void) {
     };
 }
 
-static void update_csma_parameters() {
+static void update_csma_parameters(void) {
     int32_t airtime_pct = channel.airtime * 100;
     int32_t new_cw_band;
 
@@ -81,64 +70,29 @@ static void update_csma_parameters() {
     }
 }
 
-static uint16_t current_airtime_bin() {
-    return (get_time() % AIRTIME_LONGTERM_MS) / AIRTIME_BINLEN_MS;
-}
+void csma_record_airtime(uint32_t airtime_ms) {
+    uint16_t current = (monotonic_ms() % AIRTIME_LONGTERM_MS) / AIRTIME_BINLEN_MS;
+    uint16_t previous = (current + AIRTIME_BINS - 1) % AIRTIME_BINS;
 
-void csma_update_airtime() {
-    uint16_t cb = current_airtime_bin();
-    uint16_t pb = cb - 1;
-
-    if (cb - 1 < 0) {
-        pb = AIRTIME_BINS - 1;
-    }
-
-    uint16_t nb = cb+1;
-
-    if (nb == AIRTIME_BINS) {
-        nb = 0;
-    }
-
-    airtime_bins[nb] = 0; 
-    channel.airtime = (float) (airtime_bins[cb] + airtime_bins[pb]) / (2.0*AIRTIME_BINLEN_MS);
+    airtime_bins[current] += airtime_ms;
+    airtime_bins[(current + 1) % AIRTIME_BINS] = 0;
+    channel.airtime = (airtime_bins[current] + airtime_bins[previous]) / (2.0f * AIRTIME_BINLEN_MS);
 
     uint32_t longterm_airtime_sum = 0;
-
     for (uint16_t bin = 0; bin < AIRTIME_BINS; bin++) {
         longterm_airtime_sum += airtime_bins[bin];
     }
-
-    channel.longterm_airtime = (float)longterm_airtime_sum / (float)AIRTIME_LONGTERM_MS;
-
-    float longterm_channel_util_sum = 0.0;
-
-    for (uint16_t bin = 0; bin < AIRTIME_BINS; bin++) {
-        longterm_channel_util_sum += longterm_bins[bin];
-    }
-
-    channel.longterm_channel_util = (float)longterm_channel_util_sum / (float)AIRTIME_BINS;
+    channel.longterm_airtime = (float)longterm_airtime_sum / AIRTIME_LONGTERM_MS;
 
     update_csma_parameters();
     rnode_send_stat_channel(&channel);
 }
 
-void csma_add_airtime(uint32_t ms) {
-    uint16_t    cb = current_airtime_bin();
-    uint16_t    nb = cb + 1;
-
-    if (nb == AIRTIME_BINS) {
-        nb = 0;
-    }
-
-    airtime_bins[cb] += ms;
-    airtime_bins[nb] = 0;
-}
-
-uint32_t csma_get_cw() {
+uint32_t csma_backoff_ms(void) {
     csma_cw_t cw = current_window();
-    return (cw.min + random() % (cw.max - cw.min + 1)) * csma_slot_ms;
+    return (cw.min + random() % (cw.max - cw.min + 1)) * CSMA_SLOT_MS;
 }
 
-void csma_update_current_rssi() {
+void csma_update_current_rssi(void) {
     channel.current_rssi = sx126x_current_rssi();
 }

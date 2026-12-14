@@ -9,7 +9,6 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <unistd.h>
-#include <stdio.h>
 #include <string.h>
 #include <syslog.h>
 
@@ -19,22 +18,24 @@
 #include "csma.h"
 
 typedef struct item_t {
-    uint8_t         *data;
-    size_t          len;
     struct item_t   *next;
+    size_t          len;
+    uint8_t         data[];
 } item_t;
 
-static struct item_t    *head = NULL;
-static struct item_t    *tail = NULL;
-static pthread_mutex_t  mux;
+static item_t *head;
+static item_t *tail;
+static pthread_mutex_t mux = PTHREAD_MUTEX_INITIALIZER;
 
-static bool             tx_enable = false;
-static uint64_t         tx_delay;
-static uint32_t         tx_header_timeout;
-static uint32_t         tx_data_timeout;
-static uint64_t         tx_disabled;
-static uint64_t         tx_wait_timeout;
-static uint64_t         rssi_delay;
+static struct {
+    bool tx_enabled;
+    uint32_t header_timeout_ms;
+    uint32_t data_timeout_ms;
+    uint64_t busy_until_ms;
+    uint64_t next_tx_ms;
+    uint64_t tx_deadline_ms;
+    uint64_t next_rssi_ms;
+} schedule;
 
 static item_t *pop_locked(void) {
     item_t *item = head;
@@ -51,125 +52,125 @@ static item_t *pop_locked(void) {
 
 static void send_packet(item_t *item) {
     syslog(LOG_INFO, "Queue: pop to air (%zu)", item->len);
-    tx_wait_timeout = get_time() + rnode_to_air(item->data, item->len) * 2;
-    free(item->data);
+    uint32_t airtime_ms = rnode_to_air(item->data, item->len);
+    schedule.tx_deadline_ms = monotonic_ms() + 2 * airtime_ms;
     free(item);
-    csma_update_airtime();
+    csma_record_airtime(airtime_ms);
 }
 
-static void * queue_worker(void *p) {
-    pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);
-    pthread_setcanceltype(PTHREAD_CANCEL_ASYNCHRONOUS, NULL);
-
-    while (true) {
-        uint64_t now = get_time();
-
-        if (sx126x_get_state() != SX126X_TX) {
-            item_t *item = NULL;
-            bool update_rssi = false;
-
-            pthread_mutex_lock(&mux);
-            if (!tx_enable) {
-                if (now >= tx_disabled) {
-                    syslog(LOG_WARNING, "TX disabled too long!");
-                    tx_enable = true;
-                }
-            } else if (now >= tx_delay) {
-                tx_delay = now + csma_get_cw();
-                item = pop_locked();
-            } else if (now > rssi_delay) {
-                rssi_delay = now + 1000;
-                update_rssi = true;
-            }
-            pthread_mutex_unlock(&mux);
-
-            if (item) {
-                send_packet(item);
-            } else if (update_rssi) {
-                csma_update_current_rssi();
-            }
-        } else if (now > tx_wait_timeout) {
+static void queue_tick(uint64_t now) {
+    if (sx126x_get_state() == SX126X_TX) {
+        if (now > schedule.tx_deadline_ms) {
             syslog(LOG_WARNING, "TX wait timeout! Radio restart");
             rnode_start();
         }
+        return;
+    }
+
+    item_t *item = NULL;
+    bool update_rssi = false;
+
+    pthread_mutex_lock(&mux);
+    if (!schedule.tx_enabled) {
+        if (now >= schedule.busy_until_ms) {
+            syslog(LOG_WARNING, "TX disabled too long!");
+            schedule.tx_enabled = true;
+        }
+    } else if (now >= schedule.next_tx_ms) {
+        schedule.next_tx_ms = now + csma_backoff_ms();
+        item = pop_locked();
+    } else if (now > schedule.next_rssi_ms) {
+        schedule.next_rssi_ms = now + 1000;
+        update_rssi = true;
+    }
+    pthread_mutex_unlock(&mux);
+
+    if (item) {
+        send_packet(item);
+    } else if (update_rssi) {
+        csma_update_current_rssi();
+    }
+}
+
+static void *queue_worker(void *arg) {
+    (void)arg;
+    while (true) {
+        queue_tick(monotonic_ms());
         usleep(1000);
     }
 }
 
-void queue_init() {
-
-    pthread_mutex_init(&mux, NULL);
-
+bool queue_init(void) {
+    queue_medium_state(CAUSE_INIT);
     pthread_t thread;
-
-    pthread_create(&thread, NULL, queue_worker, NULL);
+    int error = pthread_create(&thread, NULL, queue_worker, NULL);
+    if (error) {
+        syslog(LOG_ERR, "Cannot start queue worker: %s", strerror(error));
+        return false;
+    }
     pthread_detach(thread);
+    return true;
 }
 
 void queue_set_busy_timeout(uint32_t header_ms, uint32_t data_ms) {
     pthread_mutex_lock(&mux);
-    tx_header_timeout = header_ms;
-    tx_data_timeout = data_ms;
+    schedule.header_timeout_ms = header_ms;
+    schedule.data_timeout_ms = data_ms;
     pthread_mutex_unlock(&mux);
 }
 
 void queue_push(const uint8_t *buf, size_t len) {
     syslog(LOG_INFO, "Queue: push (%zu bytes)", len);
 
-    item_t *item = malloc(sizeof(item_t));
-    if (!item) {
-        syslog(LOG_ERR, "Queue: allocation failed");
+    if (len > SIZE_MAX - sizeof(item_t)) {
+        syslog(LOG_ERR, "Queue: item too large");
         return;
     }
 
-    item->data = malloc(len);
-    if (!item->data) {
-        free(item);
+    item_t *item = malloc(sizeof(*item) + len);
+    if (!item) {
         syslog(LOG_ERR, "Queue: allocation failed");
         return;
     }
     item->len = len;
     item->next = NULL;
-
     memcpy(item->data, buf, len);
 
     pthread_mutex_lock(&mux);
-
-    if (head == NULL && tail == NULL) {
-        head = tail = item;
-    } else {
+    if (tail) {
         tail->next = item;
-        tail = item;
+    } else {
+        head = item;
     }
-
+    tail = item;
     pthread_mutex_unlock(&mux);
 }
 
 void queue_medium_state(cause_medium_t cause) {
-    uint64_t    now = get_time();
+    uint64_t now = monotonic_ms();
 
     pthread_mutex_lock(&mux);
-    switch(cause) {
+    switch (cause) {
         case CAUSE_INIT:
         case CAUSE_TX_DONE:
-            tx_enable = true;
-            tx_delay = now;
+            schedule.tx_enabled = true;
+            schedule.next_tx_ms = now;
             break;
 
         case CAUSE_RX_DONE:
         case CAUSE_HEADER_ERR:
-            tx_enable = true;
-            tx_delay = now + csma_get_cw();
+            schedule.tx_enabled = true;
+            schedule.next_tx_ms = now + csma_backoff_ms();
             break;
 
         case CAUSE_PREAMBLE_DETECTED:
-            tx_enable = false;
-            tx_disabled = now + tx_header_timeout;
+            schedule.tx_enabled = false;
+            schedule.busy_until_ms = now + schedule.header_timeout_ms;
             break;
 
         case CAUSE_HEADER_VALID:
-            tx_enable = false;
-            tx_disabled = now + tx_data_timeout;
+            schedule.tx_enabled = false;
+            schedule.busy_until_ms = now + schedule.data_timeout_ms;
             break;
     }
     pthread_mutex_unlock(&mux);
