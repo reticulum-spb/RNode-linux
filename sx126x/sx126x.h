@@ -47,6 +47,9 @@ typedef enum {
     BW_500000               = 0x06,
 } bw_t;
 
+/* LoRa coding rate is 4 / (4 + register value). */
+#define LORA_CR_BASE 4
+
 typedef enum {
     CR_4_4                  = 0x00,
     CR_4_5                  = 0x01,
@@ -74,73 +77,42 @@ typedef enum {
     CAUSE_TX_DONE
 } cause_medium_t;
 
-typedef enum {
-    STATUS_DATA_AVAILABLE   = 0x04,
-    STATUS_CMD_TIMEOUT      = 0x06,
-    STATUS_CMD_ERROR        = 0x08,
-    STATUS_CMD_FAILED       = 0x0A,
-    STATUS_CMD_TX_DONE      = 0x0C,
-    STATUS_MODE_STDBY_RC    = 0x20,
-    STATUS_MODE_STDBY_XOSC  = 0x30,
-    STATUS_MODE_FS          = 0x40,
-    STATUS_MODE_RX          = 0x50,
-    STATUS_MODE_TX          = 0x60
-} status_mode_t;
-
-typedef enum {
-    SX126X_IDLE = 0,
-    SX126X_RX_SINGLE,
-    SX126X_RX_CONTINUOUS,
-    SX126X_TX
-} state_t;
-
-typedef void (*sx126x_rx_done_callback_t)(uint16_t len);
-typedef void (*sx126x_tx_done_callback_t)(void);
-typedef void (*sx126x_medium_callback_t)(cause_medium_t cause);
-typedef void (*sx126x_timeout_callback_t)(void);
+typedef struct {
+    uint8_t port, pin;
+} sx126x_gpio_t;
 
 typedef struct {
-    sx126x_rx_done_callback_t rx_done;
-    sx126x_tx_done_callback_t tx_done;
-    sx126x_medium_callback_t medium;
-    sx126x_timeout_callback_t timeout;
+    const char *spi;
+    sx126x_gpio_t cs, rst, busy, dio1, rx_en, tx_en;
+} sx126x_config_t;
+
+typedef struct {
+    bool (*rx_done)(uint16_t len);
+    bool (*tx_done)(void);
+    void (*medium)(cause_medium_t cause);
 } sx126x_callbacks_t;
 
 bool sx126x_bw_from_hz(uint32_t hz, bw_t *bw);
 uint32_t sx126x_bw_hz(bw_t bw);
 
-bool sx126x_init_spi(const char *spidev, uint8_t cs_port, uint8_t cs_pin);
-bool sx126x_init_rst(uint8_t port, uint8_t pin);
-bool sx126x_init_busy(uint8_t port, uint8_t pin);
-bool sx126x_init_dio1(uint8_t port, uint8_t pin);
-bool sx126x_init_tx_en(uint8_t port, uint8_t pin);
-bool sx126x_init_rx_en(uint8_t port, uint8_t pin);
-
+bool sx126x_init(const sx126x_config_t *config);
 void sx126x_set_callbacks(sx126x_callbacks_t callbacks);
+int sx126x_irq_fd(void);
+/* Consume one rising edge after poll() reports POLLIN. */
+bool sx126x_handle_irq(void);
 
 bool sx126x_begin(void);
+bool sx126x_set_dio3_txco_ctrl(uint8_t voltage, uint16_t delay_ticks);
+bool sx126x_set_freq(uint64_t hz);
+bool sx126x_set_tx_power(uint8_t dbm);
+bool sx126x_set_lora_modulation(uint8_t sf, bw_t bw, cr_t cr, ldro_t ldro);
+bool sx126x_set_lora_packet(header_type_t header, uint8_t preamble_len, uint8_t payload_len, crc_t crc);
+bool sx126x_set_sync_word(uint16_t word);
+bool sx126x_recalibrate(void);
 
-void sx126x_set_dio3_txco_ctrl(uint8_t voltage, uint16_t delay);
-void sx126x_set_freq(uint64_t x);
-void sx126x_set_tx_power(uint8_t db);
-void sx126x_set_lora_modulation(uint8_t sf, bw_t bw, cr_t cr, ldro_t ldro);
-void sx126x_set_lora_packet(header_type_t header_type, uint8_t preamble_len, uint8_t payload_len, crc_t crc);
-void sx126x_set_sync_word(uint16_t x);
-
-void sx126x_begin_packet(void);
-void sx126x_write(const uint8_t *buf, uint8_t len);
-void sx126x_end_packet(void);
-
-void sx126x_request(uint32_t timeout);
-uint8_t sx126x_available(void);
-void sx126x_read(uint8_t *buf, uint16_t len);
-void sx126x_packet_signal(float *rssi, float *snr, float *signal_rssi);
-void sx126x_packet_signal_raw(uint8_t *rssi, int8_t *snr, uint8_t *signal_rssi);
-
+bool sx126x_transmit(const uint8_t *buf, uint8_t len);
+bool sx126x_request(uint32_t timeout_ms);
+bool sx126x_read(uint8_t *buf, uint16_t len);
+bool sx126x_packet_signal_raw(uint8_t *rssi, int8_t *snr, uint8_t *signal_rssi);
+bool sx126x_current_rssi(int8_t *rssi_dbm);
 uint32_t sx126x_air_time(uint16_t len, uint32_t *preamble_ms, uint32_t *data_ms);
-
-int8_t sx126x_current_rssi(void);
-state_t sx126x_get_state(void);
-status_mode_t sx126x_get_status_mode(void);
-
-void sx126x_recalibrate(void);

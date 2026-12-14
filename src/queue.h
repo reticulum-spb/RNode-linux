@@ -8,13 +8,10 @@
 
 #pragma once
 
-#include <stddef.h>
-#include <stdint.h>
-#include <stdbool.h>
-#include "sx126x.h"
+#include "packet.h"
 
-bool queue_init(void);
-void queue_set_busy_timeout(uint32_t header_ms, uint32_t data_ms);
-void queue_push(const uint8_t *buf, size_t len);
+bool queue_empty(void);
+bool queue_push(const uint8_t *data, size_t len);
 
-void queue_medium_state(cause_medium_t cause);
+/* A popped packet remains valid until the next push. */
+packet_view_t queue_pop(void);

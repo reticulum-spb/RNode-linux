@@ -18,7 +18,14 @@ enum {
     REG_OCP_CONFIGURATION  = 0x08E7,
     STANDBY_RC             = 0x00,
     LORA_MODEM             = 0x01,
-    PA_RAMP_200U           = 0x04
+    PA_RAMP_200_US         = 0x04,
+    STATUS_MODE_MASK       = 0x70,
+    STATUS_MODE_STDBY_RC   = 0x20,
+    CALIBRATE_ALL          = 0xFF,
+    XTAL_HZ                = 32000000,
+    PLL_SCALE              = 1 << 25,
+    TIMEOUT_TICKS_PER_MS   = 64,
+    MAX_TIMEOUT_TICKS      = 0xFFFFFF
 };
 
 enum {
@@ -72,9 +79,9 @@ static const uint32_t bandwidth_hz[] = {
 };
 
 static struct {
-    _Atomic state_t state;
     sx126x_callbacks_t callbacks;
-    uint8_t tx_offset, rx_offset, payload_len;
+    uint8_t rx_offset, rx_remaining, rx_payload_len;
+    bool crc_error;
     header_type_t header_type;
     uint8_t preamble_len;
     crc_t crc;
@@ -82,8 +89,7 @@ static struct {
     uint32_t bw_hz;
     uint8_t calibrate_min, calibrate_max;
 } radio = {
-    .state = SX126X_IDLE,
-    .payload_len = 32,
+    .rx_payload_len = UINT8_MAX,
     .header_type = HEADER_EXPLICIT,
     .preamble_len = 12,
     .crc = CRC_ON,
@@ -111,26 +117,26 @@ static bool write_param(uint8_t command, uint8_t value) {
     return sx126x_spi_write(msg, sizeof(msg));
 }
 
-static void write_reg(uint16_t reg, const uint8_t *buf, size_t len) {
+static bool write_reg(uint16_t reg, const uint8_t *buf, size_t len) {
     uint8_t msg[len + 3];
     msg[0] = CMD_WRITE_REGISTER;
     msg[1] = reg >> 8;
     msg[2] = reg & 0xFF;
     memcpy(msg + 3, buf, len);
-    sx126x_spi_write(msg, sizeof(msg));
+    return sx126x_spi_write(msg, sizeof(msg));
 }
 
-static void set_packet_params(uint8_t preamble, header_type_t header, uint8_t payload, crc_t crc) {
+static bool set_packet_params(uint8_t preamble, header_type_t header, uint8_t payload, crc_t crc) {
     uint8_t msg[] = { CMD_SET_PACKET_PARAMS, 0, preamble, header, payload, crc, 0, 0, 0, 0 };
-    sx126x_spi_write(msg, sizeof(msg));
+    return sx126x_spi_write(msg, sizeof(msg));
 }
 
-static void clear_irq_status(uint16_t mask) {
+static bool clear_irq_status(uint16_t mask) {
     uint8_t msg[] = { CMD_CLEAR_IRQ_STATUS, mask >> 8, mask & 0xFF };
-    sx126x_spi_write(msg, sizeof(msg));
+    return sx126x_spi_write(msg, sizeof(msg));
 }
 
-static void set_irq_mask(void) {
+static bool set_irq_mask(void) {
     const uint16_t mask = IRQ_HEADER_VALID | IRQ_TX_DONE | IRQ_RX_DONE | IRQ_HEADER_ERR |
                           IRQ_CRC_ERR | IRQ_PREAMBLE_DETECTED;
     uint8_t msg[] = {
@@ -139,37 +145,22 @@ static void set_irq_mask(void) {
         mask >> 8, mask & 0xFF, /* DIO1 */
         0, 0, 0, 0             /* DIO2, DIO3 */
     };
-    sx126x_wait_on_busy();
-    clear_irq_status(IRQ_ALL);
-    sx126x_spi_write(msg, sizeof(msg));
+    return clear_irq_status(IRQ_ALL) && sx126x_spi_write(msg, sizeof(msg));
 }
 
-static uint16_t get_irq_status(void) {
-    uint8_t cmd = CMD_GET_IRQ_STATUS;
-    uint8_t ans[3] = {0};
-    sx126x_spi_query(&cmd, 1, ans, sizeof(ans));
-    return (ans[1] << 8) | ans[2];
-}
-
-static void receive_packet(void) {
+static bool receive_packet(void) {
     uint8_t cmd = CMD_GET_RX_BUFFER_STATUS;
-    uint8_t ans[3] = {0};
-    sx126x_spi_query(&cmd, 1, ans, sizeof(ans));
-    radio.rx_offset = ans[2];
-    radio.payload_len = ans[1];
-    if (radio.callbacks.rx_done) {
-        radio.callbacks.rx_done(radio.payload_len);
+    uint8_t ans[3];
+    if (!sx126x_spi_query(&cmd, 1, ans, sizeof(ans))) {
+        return false;
     }
+    radio.rx_offset = ans[2];
+    radio.rx_remaining = ans[1];
+    return !radio.callbacks.rx_done || radio.callbacks.rx_done(radio.rx_remaining);
 }
 
 void sx126x_set_callbacks(sx126x_callbacks_t callbacks) {
     radio.callbacks = callbacks;
-}
-
-void sx126x_handle_timeout(void) {
-    if (radio.callbacks.timeout) {
-        radio.callbacks.timeout();
-    }
 }
 
 static void notify_medium(cause_medium_t cause, const char *event) {
@@ -179,16 +170,26 @@ static void notify_medium(cause_medium_t cause, const char *event) {
     }
 }
 
-void sx126x_handle_irq(void) {
-    static bool crc_ok = true;
-    uint16_t status = get_irq_status();
-
-    if (status & IRQ_CRC_ERR) {
-        syslog(LOG_INFO, "IRQ: CRC ERR");
-        crc_ok = false;
+bool sx126x_handle_irq(void) {
+    if (!sx126x_read_irq_event()) {
+        return false;
     }
+    uint8_t cmd = CMD_GET_IRQ_STATUS;
+    uint8_t ans[3];
+    if (!sx126x_spi_query(&cmd, 1, ans, sizeof(ans))) {
+        return false;
+    }
+    uint16_t status = (ans[1] << 8) | ans[2];
+    if (!status) {
+        return true;
+    }
+    /* A callback may start a new transfer and raise another IRQ. */
+    if (!clear_irq_status(status)) {
+        return false;
+    }
+
     if (status & IRQ_PREAMBLE_DETECTED) {
-        crc_ok = true;
+        radio.crc_error = false;
         notify_medium(CAUSE_PREAMBLE_DETECTED, "PREAMBLE DETECTED");
     }
     if (status & IRQ_HEADER_VALID) {
@@ -197,64 +198,58 @@ void sx126x_handle_irq(void) {
     if (status & IRQ_HEADER_ERR) {
         notify_medium(CAUSE_HEADER_ERR, "HEADER ERR");
     }
-    if (status & IRQ_RX_DONE) {
-        notify_medium(CAUSE_RX_DONE, "RX DONE");
-        if (crc_ok) {
-            receive_packet();
+    if (status & IRQ_CRC_ERR) {
+        radio.crc_error = true;
+    }
+    if (status & (IRQ_RX_DONE | IRQ_CRC_ERR)) {
+        notify_medium(CAUSE_RX_DONE, radio.crc_error ? "CRC ERR" : "RX DONE");
+        if (!radio.crc_error && !receive_packet()) {
+            return false;
         }
     }
     if (status & IRQ_TX_DONE) {
         notify_medium(CAUSE_TX_DONE, "TX DONE");
-        if (radio.callbacks.tx_done) {
-            radio.callbacks.tx_done();
+        if (radio.callbacks.tx_done && !radio.callbacks.tx_done()) {
+            return false;
         }
     }
-
-    clear_irq_status(0x7F);
-    set_irq_mask();
-}
-
-bool sx126x_begin(void) {
-    sx126x_hw_reset();
-    radio.state = SX126X_IDLE;
-    sx126x_switch_ant(SX126X_IDLE);
-
-    if (!write_param(CMD_SET_STANDBY, STANDBY_RC) ||
-        (sx126x_get_status_mode() & 0x70) != STATUS_MODE_STDBY_RC ||
-        !write_param(CMD_SET_PACKET_TYPE, LORA_MODEM)) {
-        return false;
-    }
-
-    uint8_t base_addr[] = { CMD_SET_BUFFER_BASE, 0, 0 };
-    sx126x_wait_on_busy();
-    sx126x_spi_write(base_addr, sizeof(base_addr));
-    set_irq_mask();
     return true;
 }
 
-static void calibrate(void) {
-    write_param(CMD_SET_STANDBY, STANDBY_RC);
-    write_param(CMD_CALIBRATE, 0xFF);
+bool sx126x_begin(void) {
+    radio.crc_error = false;
+    radio.rx_remaining = 0;
+
+    uint8_t cmd = CMD_GET_STATUS;
+    uint8_t status;
+    uint8_t base_addr[] = { CMD_SET_BUFFER_BASE, 0, 0 };
+    return sx126x_hw_reset() && sx126x_switch_ant(ANT_OFF) &&
+           write_param(CMD_SET_STANDBY, STANDBY_RC) &&
+           sx126x_spi_query(&cmd, 1, &status, 1) &&
+           (status & STATUS_MODE_MASK) == STATUS_MODE_STDBY_RC &&
+           write_param(CMD_SET_PACKET_TYPE, LORA_MODEM) &&
+           sx126x_spi_write(base_addr, sizeof(base_addr)) && set_irq_mask();
 }
 
-static void calibrate_image(void) {
-    uint8_t msg[] = { CMD_CALIBRATE_IMAGE, radio.calibrate_min, radio.calibrate_max };
-    sx126x_wait_on_busy();
-    sx126x_spi_write(msg, sizeof(msg));
+static bool calibrate(void) {
+    return write_param(CMD_SET_STANDBY, STANDBY_RC) && write_param(CMD_CALIBRATE, CALIBRATE_ALL);
 }
 
-void sx126x_set_dio3_txco_ctrl(uint8_t voltage, uint16_t delay) {
-    uint8_t msg[] = { CMD_SET_DIO3_TCXO, voltage, 0, delay >> 8, delay & 0xFF };
-    sx126x_spi_write(msg, sizeof(msg));
-    calibrate();
+static bool calibrate_image(uint8_t min, uint8_t max) {
+    uint8_t msg[] = { CMD_CALIBRATE_IMAGE, min, max };
+    return sx126x_spi_write(msg, sizeof(msg));
 }
 
-void sx126x_recalibrate(void) {
-    calibrate();
-    calibrate_image();
+bool sx126x_set_dio3_txco_ctrl(uint8_t voltage, uint16_t delay_ticks) {
+    uint8_t msg[] = { CMD_SET_DIO3_TCXO, voltage, 0, delay_ticks >> 8, delay_ticks & 0xFF };
+    return sx126x_spi_write(msg, sizeof(msg)) && calibrate();
 }
 
-void sx126x_set_freq(uint64_t hz) {
+bool sx126x_recalibrate(void) {
+    return calibrate() && calibrate_image(radio.calibrate_min, radio.calibrate_max);
+}
+
+bool sx126x_set_freq(uint64_t hz) {
     static const struct {
         uint64_t upper_hz;
         uint8_t min, max;
@@ -269,147 +264,127 @@ void sx126x_set_freq(uint64_t hz) {
     while (i + 1 < sizeof(bands) / sizeof(bands[0]) && hz >= bands[i].upper_hz) {
         ++i;
     }
-    radio.calibrate_min = bands[i].min;
-    radio.calibrate_max = bands[i].max;
-    calibrate_image();
 
-    uint64_t freq = hz * 33554432 / 32000000;
+    uint64_t freq = hz * PLL_SCALE / XTAL_HZ;
     uint8_t msg[] = { CMD_SET_RF_FREQUENCY, (freq >> 24) & 0xFF, (freq >> 16) & 0xFF,
                       (freq >> 8) & 0xFF, freq & 0xFF };
-    sx126x_wait_on_busy();
-    sx126x_spi_write(msg, sizeof(msg));
+    if (!calibrate_image(bands[i].min, bands[i].max) || !sx126x_spi_write(msg, sizeof(msg))) {
+        return false;
+    }
+    radio.calibrate_min = bands[i].min;
+    radio.calibrate_max = bands[i].max;
+    return true;
 }
 
-void sx126x_set_tx_power(uint8_t db) {
+bool sx126x_set_tx_power(uint8_t dbm) {
     /* Tuned for E22-...M30S */
-    if (db > 30) {
-        db = 30;
-    } else if (db < 8) {
-        db = 8;
+    enum { MIN_DBM = 8, MAX_DBM = 30, HIGH_POWER_DBM = 22, PA_GAIN_DB = 17 };
+    if (dbm > MAX_DBM) {
+        dbm = MAX_DBM;
+    } else if (dbm < MIN_DBM) {
+        dbm = MIN_DBM;
     }
 
+    bool high_power = dbm > HIGH_POWER_DBM;
     uint8_t pa_config[] = { CMD_SET_PA_CONFIG, 0x04, 0x07, 0x00, 0x01 };
-    sx126x_wait_on_busy();
-    sx126x_spi_write(pa_config, sizeof(pa_config));
-
-    uint8_t ocp_param = db > 22 ? 0x38 : 0x18;
-    sx126x_wait_on_busy();
-    write_reg(REG_OCP_CONFIGURATION, &ocp_param, 1);
-    write_param(CMD_SET_REGULATOR, db > 22 ? 0x01 : 0x11);
-
-    uint8_t tx_params[] = { CMD_SET_TX_PARAMS, (uint8_t)(db - 17), PA_RAMP_200U };
-    sx126x_wait_on_busy();
-    sx126x_spi_write(tx_params, sizeof(tx_params));
+    uint8_t ocp_param = high_power ? 0x38 : 0x18;
+    uint8_t tx_params[] = { CMD_SET_TX_PARAMS, (uint8_t)(dbm - PA_GAIN_DB), PA_RAMP_200_US };
+    return sx126x_spi_write(pa_config, sizeof(pa_config)) &&
+           write_reg(REG_OCP_CONFIGURATION, &ocp_param, 1) &&
+           write_param(CMD_SET_REGULATOR, high_power ? 0x01 : 0x11) &&
+           sx126x_spi_write(tx_params, sizeof(tx_params));
 }
 
-void sx126x_set_lora_modulation(uint8_t sf, bw_t bw, cr_t cr, ldro_t ldro) {
+bool sx126x_set_lora_modulation(uint8_t sf, bw_t bw, cr_t cr, ldro_t ldro) {
     uint8_t msg[] = { CMD_SET_MODULATION, sf, bw, cr, ldro, 0, 0, 0, 0 };
+    uint32_t bw_hz = sx126x_bw_hz(bw);
+    if (!bw_hz || !sx126x_spi_write(msg, sizeof(msg))) {
+        return false;
+    }
     radio.sf = sf;
-    radio.cr = cr + 4;
-    radio.bw_hz = sx126x_bw_hz(bw);
-
-    sx126x_wait_on_busy();
-    sx126x_spi_write(msg, sizeof(msg));
+    radio.cr = cr + LORA_CR_BASE;
+    radio.bw_hz = bw_hz;
+    return true;
 }
 
-void sx126x_set_lora_packet(header_type_t header_type, uint8_t preamble_len, uint8_t payload_len, crc_t crc) {
-    sx126x_wait_on_busy();
-    set_packet_params(preamble_len, header_type, payload_len, crc);
+bool sx126x_set_lora_packet(header_type_t header, uint8_t preamble_len, uint8_t payload_len, crc_t crc) {
+    if (!set_packet_params(preamble_len, header, payload_len, crc)) {
+        return false;
+    }
     radio.preamble_len = preamble_len;
-    radio.header_type = header_type;
+    radio.header_type = header;
+    radio.rx_payload_len = payload_len;
     radio.crc = crc;
+    return true;
 }
 
-void sx126x_set_sync_word(uint16_t x) {
-    uint8_t msg[] = { x >> 8, x & 0xFF };
-    if (x <= 0xFF) {
-        msg[0] = (x & 0xF0) | 0x04;
-        msg[1] = (x << 4) | 0x04;
+bool sx126x_set_sync_word(uint16_t word) {
+    uint8_t msg[] = { word >> 8, word & 0xFF };
+    if (word <= 0xFF) {
+        msg[0] = (word & 0xF0) | 0x04;
+        msg[1] = (word << 4) | 0x04;
     }
-    sx126x_wait_on_busy();
-    write_reg(REG_LORA_SYNC_WORD_MSB, msg, sizeof(msg));
+    return write_reg(REG_LORA_SYNC_WORD_MSB, msg, sizeof(msg));
 }
 
-void sx126x_begin_packet(void) {
-    radio.payload_len = 0;
-    radio.tx_offset = 0;
+static bool start_transfer(antenna_t antenna, uint8_t len, uint32_t ticks) {
+    uint8_t msg[] = { antenna == ANT_TX ? CMD_SET_TX : CMD_SET_RX,
+                      (ticks >> 16) & 0xFF, (ticks >> 8) & 0xFF, ticks & 0xFF };
+    if (!set_packet_params(radio.preamble_len, radio.header_type, len, radio.crc) ||
+        !sx126x_switch_ant(antenna) || !sx126x_spi_write(msg, sizeof(msg))) {
+        return false;
+    }
+    radio.crc_error = false;
+    return true;
 }
 
-void sx126x_write(const uint8_t *buf, uint8_t len) {
-    sx126x_wait_on_busy();
-    uint8_t msg[len + 2];
-    msg[0] = CMD_WRITE_BUFFER;
-    msg[1] = radio.tx_offset;
+bool sx126x_transmit(const uint8_t *buf, uint8_t len) {
+    uint8_t msg[UINT8_MAX + 2] = { CMD_WRITE_BUFFER, 0 };
     memcpy(msg + 2, buf, len);
-    radio.tx_offset += len;
-    sx126x_spi_write(msg, sizeof(msg));
-    radio.payload_len += len;
+    return sx126x_spi_write(msg, len + 2) && start_transfer(ANT_TX, len, 0);
 }
 
-static void start_transfer(state_t state, uint32_t timeout) {
-    radio.state = state;
-    sx126x_wait_on_busy();
-    set_packet_params(radio.preamble_len, radio.header_type, radio.payload_len, radio.crc);
-    set_irq_mask();
-    sx126x_switch_ant(state);
-
-    uint8_t msg[] = { state == SX126X_TX ? CMD_SET_TX : CMD_SET_RX,
-                      (timeout >> 16) & 0xFF, (timeout >> 8) & 0xFF, timeout & 0xFF };
-    sx126x_wait_on_busy();
-    sx126x_spi_write(msg, sizeof(msg));
-}
-
-void sx126x_end_packet(void) {
-    start_transfer(SX126X_TX, 0);
-}
-
-void sx126x_request(uint32_t timeout) {
-    if (timeout == RX_CONTINUOUS) {
-        start_transfer(SX126X_RX_CONTINUOUS, timeout);
-        return;
+bool sx126x_request(uint32_t timeout_ms) {
+    if (timeout_ms == RX_CONTINUOUS) {
+        return start_transfer(ANT_RX, radio.rx_payload_len, RX_CONTINUOUS);
     }
-    timeout <<= 6;
-    start_transfer(SX126X_RX_SINGLE, timeout > 0xFFFFFF ? RX_SINGLE : timeout);
+    uint32_t ticks = timeout_ms > MAX_TIMEOUT_TICKS / TIMEOUT_TICKS_PER_MS
+                     ? RX_SINGLE : timeout_ms * TIMEOUT_TICKS_PER_MS;
+    return start_transfer(ANT_RX, radio.rx_payload_len, ticks);
 }
 
-uint8_t sx126x_available(void) {
-    return radio.payload_len;
-}
-
-void sx126x_read(uint8_t *buf, uint16_t len) {
-    sx126x_wait_on_busy();
+bool sx126x_read(uint8_t *buf, uint16_t len) {
     uint8_t cmd[] = { CMD_READ_BUFFER, radio.rx_offset };
-    uint8_t ans[len + 1];
-    sx126x_spi_query(cmd, sizeof(cmd), ans, sizeof(ans));
+    uint8_t ans[UINT8_MAX + 1];
+    if (len > radio.rx_remaining || !sx126x_spi_query(cmd, sizeof(cmd), ans, len + 1)) {
+        return false;
+    }
     memcpy(buf, ans + 1, len);
-    radio.payload_len = radio.payload_len > len ? radio.payload_len - len : 0;
+    radio.rx_offset += len;
+    radio.rx_remaining -= len;
+    return true;
 }
 
-void sx126x_packet_signal(float *rssi, float *snr, float *signal_rssi) {
-    uint8_t raw_rssi, raw_signal_rssi;
-    int8_t raw_snr;
-    sx126x_packet_signal_raw(&raw_rssi, &raw_snr, &raw_signal_rssi);
-    *rssi = -(float)raw_rssi / 2.0f;
-    *snr = (float)raw_snr / 4.0f;
-    *signal_rssi = -(float)raw_signal_rssi / 2.0f;
-}
-
-void sx126x_packet_signal_raw(uint8_t *rssi, int8_t *snr, uint8_t *signal_rssi) {
+bool sx126x_packet_signal_raw(uint8_t *rssi, int8_t *snr, uint8_t *signal_rssi) {
     uint8_t cmd = CMD_GET_PACKET_STATUS;
-    uint8_t ans[4] = {0};
-    sx126x_wait_on_busy();
-    sx126x_spi_query(&cmd, 1, ans, sizeof(ans));
+    uint8_t ans[4];
+    if (!sx126x_spi_query(&cmd, 1, ans, sizeof(ans))) {
+        return false;
+    }
     *rssi = ans[1];
     *snr = (int8_t)ans[2];
     *signal_rssi = ans[3];
+    return true;
 }
 
-int8_t sx126x_current_rssi(void) {
+bool sx126x_current_rssi(int8_t *rssi_dbm) {
     uint8_t cmd = CMD_GET_RSSI;
-    uint8_t raw = 0;
-    sx126x_wait_on_busy();
-    sx126x_spi_query(&cmd, 1, &raw, 1);
-    return -raw / 2;
+    uint8_t ans[2];
+    if (!sx126x_spi_query(&cmd, 1, ans, sizeof(ans))) {
+        return false;
+    }
+    *rssi_dbm = -ans[1] / 2;
+    return true;
 }
 
 uint32_t sx126x_air_time(uint16_t len, uint32_t *preamble_ms, uint32_t *data_ms) {
@@ -431,13 +406,3 @@ uint32_t sx126x_air_time(uint16_t len, uint32_t *preamble_ms, uint32_t *data_ms)
     return preamble + data;
 }
 
-state_t sx126x_get_state(void) {
-    return radio.state;
-}
-
-status_mode_t sx126x_get_status_mode(void) {
-    uint8_t msg[] = { CMD_GET_STATUS, 0 };
-    uint8_t res[2] = {0};
-    sx126x_spi_exchange(msg, res, sizeof(msg));
-    return res[1];
-}

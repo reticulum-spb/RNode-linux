@@ -13,7 +13,9 @@
 #include <stdint.h>
 
 #define PACKET_FRAME_MAX    255
-#define PACKET_DATA_MAX     (2 * (PACKET_FRAME_MAX - 1))
+#define PACKET_HEADER_LEN   1
+#define FRAME_DATA_MAX      (PACKET_FRAME_MAX - PACKET_HEADER_LEN)
+#define PACKET_DATA_MAX     (2 * FRAME_DATA_MAX)
 
 typedef struct {
     uint8_t data[PACKET_FRAME_MAX];
@@ -30,3 +32,4 @@ bool packet_encode(const uint8_t *data, size_t len, packet_frame_t *first, packe
 
 /* Borrows the frame or the reassembly buffer until the next call. */
 packet_view_t packet_decode(const uint8_t *frame, size_t len);
+void packet_reset(void);

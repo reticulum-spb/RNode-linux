@@ -9,175 +9,168 @@
 #include <fcntl.h>
 #include <gpiod.h>
 #include <linux/spi/spidev.h>
-#include <pthread.h>
-#include <string.h>
 #include <sys/ioctl.h>
 #include <syslog.h>
 #include <unistd.h>
 
 #include "linux.h"
 
+enum {
+    SPI_SPEED_HZ = 1000000,
+    RESET_DELAY_US = 10000,
+    ANT_SWITCH_US = 100,
+    BUSY_POLL_US = 1000,
+    BUSY_TIMEOUT_US = 100000
+};
+
+enum gpio_id { CS, RST, BUSY, DIO1, TX_EN, RX_EN, GPIO_COUNT };
+
 static struct {
     int spi_fd;
-    struct gpiod_line *cs, *rst, *busy, *dio1;
-    struct gpiod_line *tx_en, *rx_en;
+    struct gpiod_chip *chips[GPIO_COUNT];
+    struct gpiod_line *lines[GPIO_COUNT];
 } hw;
 
-static void *irq_worker(void *arg) {
-    (void)arg;
-    while (sx126x_get_state() == SX126X_IDLE) {
-        usleep(1000);
-    }
-
-    const struct timespec timeout = { .tv_sec = 60 };
-    for (;;) {
-        struct gpiod_line_event event;
-        int result = gpiod_line_event_wait(hw.dio1, &timeout);
-        if (result == 0) {
-            syslog(LOG_INFO, "IRQ: Timeout");
-            sx126x_handle_timeout();
-            continue;
-        }
-        if (result < 0 || gpiod_line_event_read(hw.dio1, &event) != 0) {
-            continue;
-        }
-        if (event.event_type == GPIOD_LINE_EVENT_RISING_EDGE) {
-            sx126x_handle_irq();
-        }
-    }
-}
-
-static bool request_gpio(struct gpiod_line **out, uint8_t port, uint8_t pin,
-                         const char *name, int type, int initial) {
+static bool request_gpio(enum gpio_id id, sx126x_gpio_t pin, const char *name, int type, int initial) {
     const struct gpiod_line_request_config config = {
         .consumer = name,
         .request_type = type,
     };
-    syslog(LOG_INFO, "%s GPIO %i:%i", name, port, pin);
-
-    struct gpiod_chip *chip = gpiod_chip_open_by_number(port);
-    if (!chip) {
-        syslog(LOG_ERR, "Cannot open GPIO chip for %s %i:%i: %m", name, port, pin);
+    hw.chips[id] = gpiod_chip_open_by_number(pin.port);
+    if (!hw.chips[id]) {
+        syslog(LOG_ERR, "Cannot open GPIO chip for %s %i:%i: %m", name, pin.port, pin.pin);
         return false;
     }
-    struct gpiod_line *line = gpiod_chip_get_line(chip, pin);
-    if (!line || gpiod_line_request(line, &config, initial) < 0) {
-        syslog(LOG_ERR, "Cannot request %s GPIO %i:%i: %m", name, port, pin);
-        gpiod_chip_close(chip);
+    hw.lines[id] = gpiod_chip_get_line(hw.chips[id], pin.pin);
+    if (!hw.lines[id] || gpiod_line_request(hw.lines[id], &config, initial) < 0) {
+        syslog(LOG_ERR, "Cannot request %s GPIO %i:%i: %m", name, pin.port, pin.pin);
         return false;
     }
-    *out = line;
     return true;
 }
 
-bool sx126x_init_spi(const char *spidev, uint8_t cs_port, uint8_t cs_pin) {
-    hw.spi_fd = open(spidev, O_RDWR);
+bool sx126x_init(const sx126x_config_t *config) {
+    hw.spi_fd = open(config->spi, O_RDWR);
     if (hw.spi_fd < 0) {
-        syslog(LOG_ERR, "Cannot open SPI %s: %m", spidev);
+        syslog(LOG_ERR, "Cannot open SPI %s: %m", config->spi);
         return false;
     }
-    syslog(LOG_INFO, "SPI %s", spidev);
-    if (!request_gpio(&hw.cs, cs_port, cs_pin, "sx126x_cs", GPIOD_LINE_REQUEST_DIRECTION_OUTPUT, 1)) {
-        close(hw.spi_fd);
-        return false;
+
+    const int output = GPIOD_LINE_REQUEST_DIRECTION_OUTPUT;
+    if (request_gpio(CS, config->cs, "sx126x_cs", output, 1) &&
+        request_gpio(RST, config->rst, "sx126x_rst", output, 0) &&
+        request_gpio(BUSY, config->busy, "sx126x_busy", GPIOD_LINE_REQUEST_DIRECTION_INPUT, 0) &&
+        request_gpio(DIO1, config->dio1, "sx126x_dio1", GPIOD_LINE_REQUEST_EVENT_RISING_EDGE, 0) &&
+        request_gpio(TX_EN, config->tx_en, "sx126x_tx_en", output, 0) &&
+        request_gpio(RX_EN, config->rx_en, "sx126x_rx_en", output, 0) &&
+        sx126x_irq_fd() >= 0) {
+        return true;
     }
-    return true;
-}
 
-bool sx126x_init_rst(uint8_t port, uint8_t pin) {
-    return request_gpio(&hw.rst, port, pin, "sx126x_rst", GPIOD_LINE_REQUEST_DIRECTION_OUTPUT, 0);
-}
-
-bool sx126x_init_busy(uint8_t port, uint8_t pin) {
-    return request_gpio(&hw.busy, port, pin, "sx126x_busy", GPIOD_LINE_REQUEST_DIRECTION_INPUT, 0);
-}
-
-bool sx126x_init_dio1(uint8_t port, uint8_t pin) {
-    if (!request_gpio(&hw.dio1, port, pin, "sx126x_dio1", GPIOD_LINE_REQUEST_EVENT_BOTH_EDGES, 0)) {
-        return false;
-    }
-    pthread_t thread;
-    int error = pthread_create(&thread, NULL, irq_worker, NULL);
-    if (error) {
-        syslog(LOG_ERR, "Cannot start DIO1 worker: %s", strerror(error));
-        gpiod_chip_close(gpiod_line_get_chip(hw.dio1));
-        hw.dio1 = NULL;
-        return false;
-    }
-    pthread_detach(thread);
-    return true;
-}
-
-bool sx126x_init_tx_en(uint8_t port, uint8_t pin) {
-    return request_gpio(&hw.tx_en, port, pin, "sx126x_tx_en", GPIOD_LINE_REQUEST_DIRECTION_OUTPUT, 0);
-}
-
-bool sx126x_init_rx_en(uint8_t port, uint8_t pin) {
-    return request_gpio(&hw.rx_en, port, pin, "sx126x_rx_en", GPIOD_LINE_REQUEST_DIRECTION_OUTPUT, 0);
-}
-
-void sx126x_hw_reset(void) {
-    gpiod_line_set_value(hw.rst, 0);
-    usleep(10000);
-    gpiod_line_set_value(hw.rst, 1);
-    usleep(10000);
-}
-
-void sx126x_wait_on_busy(void) {
-    unsigned count = 0;
-    while (gpiod_line_get_value(hw.busy) == 1) {
-        usleep(1000);
-        if (++count > 100) {
-            syslog(LOG_INFO, "Busy: Timeout");
-            sx126x_handle_timeout();
-            return;
+    for (int i = 0; i < GPIO_COUNT; ++i) {
+        if (hw.chips[i]) {
+            gpiod_chip_close(hw.chips[i]);
+            hw.chips[i] = NULL;
+            hw.lines[i] = NULL;
         }
     }
+    close(hw.spi_fd);
+    return false;
 }
 
-static void set_enable(struct gpiod_line *line, int value) {
-    if (line) {
-        gpiod_line_set_value(line, value);
+int sx126x_irq_fd(void) {
+    int fd = gpiod_line_event_get_fd(hw.lines[DIO1]);
+    if (fd < 0) {
+        syslog(LOG_ERR, "Cannot get DIO1 event fd: %m");
     }
+    return fd;
 }
 
-void sx126x_switch_ant(state_t state) {
-    if (state == SX126X_IDLE) {
-        set_enable(hw.rx_en, 0);
-        set_enable(hw.tx_en, 0);
-        return;
+bool sx126x_read_irq_event(void) {
+    struct gpiod_line_event event;
+    if (gpiod_line_event_read(hw.lines[DIO1], &event) < 0) {
+        syslog(LOG_ERR, "Cannot read DIO1: %m");
+        return false;
     }
-    bool tx = state == SX126X_TX;
-    set_enable(tx ? hw.rx_en : hw.tx_en, 0);
-    usleep(100);
-    set_enable(tx ? hw.tx_en : hw.rx_en, 1);
+    return event.event_type == GPIOD_LINE_EVENT_RISING_EDGE;
+}
+
+static bool set_gpio(enum gpio_id id, int value) {
+    if (gpiod_line_set_value(hw.lines[id], value) < 0) {
+        syslog(LOG_ERR, "Cannot set GPIO %s: %m", gpiod_line_consumer(hw.lines[id]));
+        return false;
+    }
+    return true;
+}
+
+bool sx126x_hw_reset(void) {
+    if (!set_gpio(RST, 0)) {
+        return false;
+    }
+    usleep(RESET_DELAY_US);
+    if (!set_gpio(RST, 1)) {
+        return false;
+    }
+    usleep(RESET_DELAY_US);
+    return true;
+}
+
+static bool wait_on_busy(void) {
+    for (unsigned elapsed = 0; elapsed <= BUSY_TIMEOUT_US; elapsed += BUSY_POLL_US) {
+        int busy = gpiod_line_get_value(hw.lines[BUSY]);
+        if (busy < 0) {
+            syslog(LOG_ERR, "Cannot read BUSY: %m");
+            return false;
+        }
+        if (!busy) {
+            return true;
+        }
+        usleep(BUSY_POLL_US);
+    }
+    syslog(LOG_ERR, "BUSY timeout");
+    return false;
+}
+
+bool sx126x_switch_ant(antenna_t antenna) {
+    if (antenna == ANT_OFF) {
+        return set_gpio(RX_EN, 0) && set_gpio(TX_EN, 0);
+    }
+    bool tx = antenna == ANT_TX;
+    if (!set_gpio(tx ? RX_EN : TX_EN, 0)) {
+        return false;
+    }
+    usleep(ANT_SWITCH_US);
+    return set_gpio(tx ? TX_EN : RX_EN, 1);
 }
 
 static bool spi_transfer(struct spi_ioc_transfer *parts, size_t count) {
-    static pthread_mutex_t spi_lock = PTHREAD_MUTEX_INITIALIZER;
-    size_t len = 0;
+    size_t expected = 0;
     for (size_t i = 0; i < count; ++i) {
-        parts[i].speed_hz = 1000000;
+        parts[i].speed_hz = SPI_SPEED_HZ;
         parts[i].bits_per_word = 8;
-        len += parts[i].len;
+        expected += parts[i].len;
     }
-
-    /* Keep manual chip select and the whole transfer together across threads. */
-    pthread_mutex_lock(&spi_lock);
-    gpiod_line_set_value(hw.cs, 0);
+    if (!wait_on_busy() || !set_gpio(CS, 0)) {
+        return false;
+    }
     int result = ioctl(hw.spi_fd, SPI_IOC_MESSAGE(count), parts);
-    gpiod_line_set_value(hw.cs, 1);
-    pthread_mutex_unlock(&spi_lock);
-    return result >= 0 && (size_t)result == len;
+    if (!set_gpio(CS, 1)) {
+        return false;
+    }
+    if (result < 0) {
+        syslog(LOG_ERR, "SPI transfer failed: %m");
+        return false;
+    }
+    if ((size_t)result != expected) {
+        syslog(LOG_ERR, "Short SPI transfer: %d of %zu bytes", result, expected);
+        return false;
+    }
+    return true;
 }
 
 bool sx126x_spi_write(const uint8_t *tx, size_t len) {
-    return sx126x_spi_exchange(tx, NULL, len);
-}
-
-bool sx126x_spi_exchange(const uint8_t *tx, uint8_t *rx, size_t len) {
     struct spi_ioc_transfer part = {
-        .tx_buf = (uintptr_t)tx, .rx_buf = (uintptr_t)rx, .len = len,
+        .tx_buf = (uintptr_t)tx, .len = len,
     };
     return spi_transfer(&part, 1);
 }

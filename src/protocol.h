@@ -25,7 +25,20 @@ enum {
     CMD_PLATFORM    = 0x48,
     CMD_MCU         = 0x49,
     CMD_FW_VERSION  = 0x50,
+    CMD_ERROR       = 0x90,
 };
 
-#define DETECT_RESP    0x46
-#define RADIO_STATE_ON 0x01
+enum {
+    ERROR_INITRADIO     = 0x01,
+    ERROR_TXFAILED      = 0x02,
+    ERROR_QUEUE_FULL    = 0x04,
+    ERROR_MODEM_TIMEOUT = 0x06,
+};
+
+#define DETECT_RESP         0x46
+#define PLATFORM_ID         0x60
+#define RADIO_STATE_OFF     0x00
+#define RADIO_STATE_ON      0x01
+#define RSSI_OFFSET         157
+#define NO_INTERFERENCE     0xFF
+#define CHANNEL_SCALE       10000

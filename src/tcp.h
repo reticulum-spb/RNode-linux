@@ -8,9 +8,14 @@
 
 #pragma once
 
+#include <poll.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
-void tcp_init(uint32_t port);
-void tcp_read(void);
+typedef void (*tcp_receive_t)(const uint8_t *buf, size_t len);
+
+bool tcp_init(uint32_t port);
+struct pollfd tcp_pollfd(void);
+bool tcp_process(struct pollfd ready, tcp_receive_t receive, void (*connected)(void));
 void tcp_send(const uint8_t *buf, size_t len);

@@ -7,21 +7,25 @@
  */
 
 #include "kiss.h"
-#include "rnode.h"
-#include "tcp.h"
 
 #define FEND    0xC0
 #define FESC    0xDB
 #define TFEND   0xDC
 #define TFESC   0xDD
 
-void kiss_decode(kiss_decoder_t *decoder, const uint8_t *buf, size_t len) {
+static kiss_output_t send_frame;
+
+void kiss_init(kiss_output_t output) {
+    send_frame = output;
+}
+
+void kiss_decode(kiss_decoder_t *decoder, const uint8_t *buf, size_t len, kiss_command_t command) {
     for (size_t i = 0; i < len; i++) {
         uint8_t byte = buf[i];
 
         if (byte == FEND) {
             if (decoder->len) {
-                rnode_command(decoder->buf[0], decoder->buf + 1, decoder->len - 1);
+                command(decoder->buf[0], decoder->buf + 1, decoder->len - 1);
             }
             decoder->len = 0;
             decoder->state = KISS_FRAME;
@@ -59,7 +63,7 @@ static uint8_t *put_byte(uint8_t *out, uint8_t byte) {
 }
 
 void kiss_send(uint8_t cmd, const uint8_t *data, size_t len) {
-    if (len >= KISS_MTU) {
+    if (!send_frame || len >= KISS_MTU) {
         return;
     }
 
@@ -70,7 +74,7 @@ void kiss_send(uint8_t cmd, const uint8_t *data, size_t len) {
         out = put_byte(out, data[i]);
     }
     *out++ = FEND;
-    tcp_send(frame, out - frame);
+    send_frame(frame, out - frame);
 }
 
 void kiss_send_u8(uint8_t cmd, uint8_t value) {

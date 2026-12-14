@@ -12,19 +12,19 @@
 #include "config.h"
 
 static const cyaml_schema_field_t gpio_fields_schema[] = {
-    CYAML_FIELD_UINT("port",            CYAML_FLAG_DEFAULT, config_gpio_t, port),
-    CYAML_FIELD_UINT("pin",             CYAML_FLAG_DEFAULT, config_gpio_t, pin),
+    CYAML_FIELD_UINT("port", CYAML_FLAG_DEFAULT, sx126x_gpio_t, port),
+    CYAML_FIELD_UINT("pin",  CYAML_FLAG_DEFAULT, sx126x_gpio_t, pin),
     CYAML_FIELD_END
 };
 
 static const cyaml_schema_field_t config_fields_schema[] = {
-    CYAML_FIELD_STRING_PTR("spi",       CYAML_FLAG_POINTER,  config_t, spi, 0, CYAML_UNLIMITED),
-    CYAML_FIELD_MAPPING("cs",           CYAML_FLAG_DEFAULT, config_t, cs, gpio_fields_schema),
-    CYAML_FIELD_MAPPING("rst",          CYAML_FLAG_DEFAULT, config_t, rst, gpio_fields_schema),
-    CYAML_FIELD_MAPPING("busy",         CYAML_FLAG_DEFAULT, config_t, busy, gpio_fields_schema),
-    CYAML_FIELD_MAPPING("dio1",         CYAML_FLAG_DEFAULT, config_t, dio1, gpio_fields_schema),
-    CYAML_FIELD_MAPPING("rx_en",        CYAML_FLAG_DEFAULT, config_t, rx_en, gpio_fields_schema),
-    CYAML_FIELD_MAPPING("tx_en",        CYAML_FLAG_DEFAULT, config_t, tx_en, gpio_fields_schema),
+    CYAML_FIELD_STRING_PTR("spi",       CYAML_FLAG_POINTER, config_t, radio.spi, 0, CYAML_UNLIMITED),
+    CYAML_FIELD_MAPPING("cs",           CYAML_FLAG_DEFAULT, config_t, radio.cs, gpio_fields_schema),
+    CYAML_FIELD_MAPPING("rst",          CYAML_FLAG_DEFAULT, config_t, radio.rst, gpio_fields_schema),
+    CYAML_FIELD_MAPPING("busy",         CYAML_FLAG_DEFAULT, config_t, radio.busy, gpio_fields_schema),
+    CYAML_FIELD_MAPPING("dio1",         CYAML_FLAG_DEFAULT, config_t, radio.dio1, gpio_fields_schema),
+    CYAML_FIELD_MAPPING("rx_en",        CYAML_FLAG_DEFAULT, config_t, radio.rx_en, gpio_fields_schema),
+    CYAML_FIELD_MAPPING("tx_en",        CYAML_FLAG_DEFAULT, config_t, radio.tx_en, gpio_fields_schema),
     CYAML_FIELD_UINT("tcp_port",        CYAML_FLAG_DEFAULT, config_t, tcp_port),
     CYAML_FIELD_END
 };

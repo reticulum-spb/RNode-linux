@@ -11,15 +11,25 @@
 
 #include "packet.h"
 
-#define FRAME_DATA_MAX  (PACKET_FRAME_MAX - 1)
 #define SEQ_MASK        0xF0
 #define SEQ_UNSET       0xFF
 #define FLAG_SPLIT      0x01
 
+static struct {
+    uint8_t data[PACKET_DATA_MAX];
+    size_t len;
+    uint8_t seq;
+} rx = { .seq = SEQ_UNSET };
+
+void packet_reset(void) {
+    rx.seq = SEQ_UNSET;
+    rx.len = 0;
+}
+
 static void make_frame(packet_frame_t *frame, uint8_t header, const uint8_t *data, size_t len) {
     frame->data[0] = header;
-    memcpy(frame->data + 1, data, len);
-    frame->len = len + 1;
+    memcpy(frame->data + PACKET_HEADER_LEN, data, len);
+    frame->len = len + PACKET_HEADER_LEN;
 }
 
 bool packet_encode(const uint8_t *data, size_t len, packet_frame_t *first, packet_frame_t *second) {
@@ -39,12 +49,6 @@ bool packet_encode(const uint8_t *data, size_t len, packet_frame_t *first, packe
 }
 
 packet_view_t packet_decode(const uint8_t *frame, size_t len) {
-    static struct {
-        uint8_t data[PACKET_DATA_MAX];
-        size_t len;
-        uint8_t seq;
-    } rx = { .seq = SEQ_UNSET };
-
     if (len == 0 || len > PACKET_FRAME_MAX) {
         return (packet_view_t){0};
     }
