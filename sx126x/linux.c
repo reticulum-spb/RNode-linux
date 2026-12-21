@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <gpiod.h>
 #include <linux/spi/spidev.h>
+#include <stdio.h>
 #include <sys/ioctl.h>
 #include <syslog.h>
 #include <unistd.h>
@@ -27,26 +28,51 @@ enum gpio_id { CS, RST, BUSY, DIO1, TX_EN, RX_EN, GPIO_COUNT };
 
 static struct {
     int spi_fd;
-    struct gpiod_chip *chips[GPIO_COUNT];
-    struct gpiod_line *lines[GPIO_COUNT];
+    struct gpiod_line_request *lines[GPIO_COUNT];
+    const char *names[GPIO_COUNT];
+    struct gpiod_edge_event_buffer *events;
 } hw;
 
-static bool request_gpio(enum gpio_id id, sx126x_gpio_t pin, const char *name, int type, int initial) {
-    const struct gpiod_line_request_config config = {
-        .consumer = name,
-        .request_type = type,
-    };
-    hw.chips[id] = gpiod_chip_open_by_number(pin.port);
-    if (!hw.chips[id]) {
+static bool request_gpio(enum gpio_id id, sx126x_gpio_t pin, const char *name) {
+    char path[32];
+    snprintf(path, sizeof(path), "/dev/gpiochip%u", pin.port);
+    struct gpiod_chip *chip = gpiod_chip_open(path);
+    if (!chip) {
         syslog(LOG_ERR, "Cannot open GPIO chip for %s %i:%i: %m", name, pin.port, pin.pin);
         return false;
     }
-    hw.lines[id] = gpiod_chip_get_line(hw.chips[id], pin.pin);
-    if (!hw.lines[id] || gpiod_line_request(hw.lines[id], &config, initial) < 0) {
-        syslog(LOG_ERR, "Cannot request %s GPIO %i:%i: %m", name, pin.port, pin.pin);
-        return false;
+
+    struct gpiod_request_config *request = gpiod_request_config_new();
+    struct gpiod_line_config *config = gpiod_line_config_new();
+    struct gpiod_line_settings *settings = gpiod_line_settings_new();
+    unsigned int offset = pin.pin;
+    if (!request || !config || !settings) {
+        goto out;
     }
-    return true;
+    gpiod_request_config_set_consumer(request, name);
+    if (id == BUSY || id == DIO1) {
+        gpiod_line_settings_set_direction(settings, GPIOD_LINE_DIRECTION_INPUT);
+        if (id == DIO1) {
+            gpiod_line_settings_set_edge_detection(settings, GPIOD_LINE_EDGE_RISING);
+        }
+    } else {
+        enum gpiod_line_value initial = id == CS ? GPIOD_LINE_VALUE_ACTIVE : GPIOD_LINE_VALUE_INACTIVE;
+        gpiod_line_settings_set_direction(settings, GPIOD_LINE_DIRECTION_OUTPUT);
+        gpiod_line_settings_set_output_value(settings, initial);
+    }
+    if (gpiod_line_config_add_line_settings(config, &offset, 1, settings) == 0) {
+        hw.lines[id] = gpiod_chip_request_lines(chip, request, config);
+        hw.names[id] = name;
+    }
+out:
+    if (!hw.lines[id]) {
+        syslog(LOG_ERR, "Cannot request %s GPIO %i:%i: %m", name, pin.port, pin.pin);
+    }
+    if (settings) gpiod_line_settings_free(settings);
+    if (config) gpiod_line_config_free(config);
+    if (request) gpiod_request_config_free(request);
+    gpiod_chip_close(chip);
+    return hw.lines[id] != NULL;
 }
 
 bool sx126x_init(const sx126x_config_t *config) {
@@ -56,30 +82,36 @@ bool sx126x_init(const sx126x_config_t *config) {
         return false;
     }
 
-    const int output = GPIOD_LINE_REQUEST_DIRECTION_OUTPUT;
-    if (request_gpio(CS, config->cs, "sx126x_cs", output, 1) &&
-        request_gpio(RST, config->rst, "sx126x_rst", output, 0) &&
-        request_gpio(BUSY, config->busy, "sx126x_busy", GPIOD_LINE_REQUEST_DIRECTION_INPUT, 0) &&
-        request_gpio(DIO1, config->dio1, "sx126x_dio1", GPIOD_LINE_REQUEST_EVENT_RISING_EDGE, 0) &&
-        request_gpio(TX_EN, config->tx_en, "sx126x_tx_en", output, 0) &&
-        request_gpio(RX_EN, config->rx_en, "sx126x_rx_en", output, 0) &&
+    hw.events = gpiod_edge_event_buffer_new(1);
+    if (!hw.events) {
+        syslog(LOG_ERR, "Cannot allocate DIO1 event buffer: %m");
+        close(hw.spi_fd);
+        return false;
+    }
+    if (request_gpio(CS, config->cs, "sx126x_cs") &&
+        request_gpio(RST, config->rst, "sx126x_rst") &&
+        request_gpio(BUSY, config->busy, "sx126x_busy") &&
+        request_gpio(DIO1, config->dio1, "sx126x_dio1") &&
+        request_gpio(TX_EN, config->tx_en, "sx126x_tx_en") &&
+        request_gpio(RX_EN, config->rx_en, "sx126x_rx_en") &&
         sx126x_irq_fd() >= 0) {
         return true;
     }
 
     for (int i = 0; i < GPIO_COUNT; ++i) {
-        if (hw.chips[i]) {
-            gpiod_chip_close(hw.chips[i]);
-            hw.chips[i] = NULL;
+        if (hw.lines[i]) {
+            gpiod_line_request_release(hw.lines[i]);
             hw.lines[i] = NULL;
         }
     }
+    gpiod_edge_event_buffer_free(hw.events);
+    hw.events = NULL;
     close(hw.spi_fd);
     return false;
 }
 
 int sx126x_irq_fd(void) {
-    int fd = gpiod_line_event_get_fd(hw.lines[DIO1]);
+    int fd = gpiod_line_request_get_fd(hw.lines[DIO1]);
     if (fd < 0) {
         syslog(LOG_ERR, "Cannot get DIO1 event fd: %m");
     }
@@ -87,17 +119,16 @@ int sx126x_irq_fd(void) {
 }
 
 bool sx126x_read_irq_event(void) {
-    struct gpiod_line_event event;
-    if (gpiod_line_event_read(hw.lines[DIO1], &event) < 0) {
+    int count = gpiod_line_request_read_edge_events(hw.lines[DIO1], hw.events, 1);
+    if (count < 0) {
         syslog(LOG_ERR, "Cannot read DIO1: %m");
-        return false;
     }
-    return event.event_type == GPIOD_LINE_EVENT_RISING_EDGE;
+    return count == 1;
 }
 
-static bool set_gpio(enum gpio_id id, int value) {
-    if (gpiod_line_set_value(hw.lines[id], value) < 0) {
-        syslog(LOG_ERR, "Cannot set GPIO %s: %m", gpiod_line_consumer(hw.lines[id]));
+static bool set_gpio(enum gpio_id id, enum gpiod_line_value value) {
+    if (gpiod_line_request_set_values(hw.lines[id], &value) < 0) {
+        syslog(LOG_ERR, "Cannot set GPIO %s: %m", hw.names[id]);
         return false;
     }
     return true;
@@ -117,8 +148,8 @@ bool sx126x_hw_reset(void) {
 
 static bool wait_on_busy(void) {
     for (unsigned elapsed = 0; elapsed <= BUSY_TIMEOUT_US; elapsed += BUSY_POLL_US) {
-        int busy = gpiod_line_get_value(hw.lines[BUSY]);
-        if (busy < 0) {
+        enum gpiod_line_value busy;
+        if (gpiod_line_request_get_values(hw.lines[BUSY], &busy) < 0) {
             syslog(LOG_ERR, "Cannot read BUSY: %m");
             return false;
         }
