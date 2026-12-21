@@ -12,7 +12,3 @@ add_subdirectory(src)
 
 install(FILES rnode.yaml DESTINATION /mnt/rns)
 install(TARGETS ${PROJECT_NAME} DESTINATION sbin)
-
-if(OPENWRT)
-    install(PROGRAMS openwrt/rnode.init DESTINATION /etc/init.d RENAME rnode)
-endif()
