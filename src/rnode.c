@@ -28,7 +28,7 @@ static void report_error(radio_error_t error) {
 }
 
 static void received(uint8_t rssi, int8_t snr, packet_view_t packet) {
-    kiss_send_u8(CMD_STAT_RSSI, RSSI_OFFSET - rssi);
+    kiss_send_u8(CMD_STAT_RSSI, RSSI_OFFSET - rssi / 2);
     kiss_send_u8(CMD_STAT_SNR, snr);
     if (packet.data) {
         kiss_send(CMD_DATA, packet.data, packet.len);
@@ -50,7 +50,7 @@ static void report_stats(csma_cw_t window, csma_channel_t channel) {
     uint8_t data[] = {
         airtime >> 8, airtime, long_airtime >> 8, long_airtime,
         util >> 8, util, long_util >> 8, long_util,
-        channel.current_rssi_dbm, channel.noise_floor_dbm,
+        channel.current_rssi_dbm + RSSI_OFFSET, channel.noise_floor_dbm + RSSI_OFFSET,
         channel.possible_interference ? channel.current_rssi_dbm + RSSI_OFFSET : NO_INTERFERENCE
     };
     kiss_send(CMD_STAT_CHTM, data, sizeof(data));

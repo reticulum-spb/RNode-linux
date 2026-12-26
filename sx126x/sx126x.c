@@ -15,9 +15,11 @@
 
 enum {
     REG_LORA_SYNC_WORD_MSB = 0x0740,
+    REG_TX_CLAMP_CONFIG    = 0x08D8,
     REG_OCP_CONFIGURATION  = 0x08E7,
     STANDBY_RC             = 0x00,
     LORA_MODEM             = 0x01,
+    REGULATOR_DCDC         = 0x01,
     PA_RAMP_200_US         = 0x04,
     STATUS_MODE_MASK       = 0x70,
     STATUS_MODE_STDBY_RC   = 0x20,
@@ -37,6 +39,7 @@ enum {
     CMD_GET_RX_BUFFER_STATUS = 0x13,
     CMD_GET_PACKET_STATUS   = 0x14,
     CMD_GET_RSSI            = 0x15,
+    CMD_READ_REGISTER       = 0x1D,
     CMD_READ_BUFFER         = 0x1E,
     CMD_SET_STANDBY         = 0x80,
     CMD_SET_RX              = 0x82,
@@ -285,13 +288,19 @@ bool sx126x_set_tx_power(uint8_t dbm) {
         dbm = MIN_DBM;
     }
 
+    /* SX1262 antenna mismatch workaround. Preserve unrelated register bits. */
+    uint8_t cmd[] = { CMD_READ_REGISTER, REG_TX_CLAMP_CONFIG >> 8, REG_TX_CLAMP_CONFIG & 0xFF };
+    uint8_t ans[2];
+    if (!sx126x_spi_query(cmd, sizeof(cmd), ans, sizeof(ans))) return false;
+    uint8_t clamp = ans[1] | 0x1E;
     bool high_power = dbm > HIGH_POWER_DBM;
     uint8_t pa_config[] = { CMD_SET_PA_CONFIG, 0x04, 0x07, 0x00, 0x01 };
     uint8_t ocp_param = high_power ? 0x38 : 0x18;
     uint8_t tx_params[] = { CMD_SET_TX_PARAMS, (uint8_t)(dbm - PA_GAIN_DB), PA_RAMP_200_US };
-    return sx126x_spi_write(pa_config, sizeof(pa_config)) &&
+    return write_reg(REG_TX_CLAMP_CONFIG, &clamp, 1) &&
+           sx126x_spi_write(pa_config, sizeof(pa_config)) &&
            write_reg(REG_OCP_CONFIGURATION, &ocp_param, 1) &&
-           write_param(CMD_SET_REGULATOR, high_power ? 0x01 : 0x11) &&
+           write_param(CMD_SET_REGULATOR, REGULATOR_DCDC) &&
            sx126x_spi_write(tx_params, sizeof(tx_params));
 }
 
@@ -341,7 +350,9 @@ static bool start_transfer(antenna_t antenna, uint8_t len, uint32_t ticks) {
 bool sx126x_transmit(const uint8_t *buf, uint8_t len) {
     uint8_t msg[UINT8_MAX + 2] = { CMD_WRITE_BUFFER, 0 };
     memcpy(msg + 2, buf, len);
-    return sx126x_spi_write(msg, len + 2) && start_transfer(ANT_TX, len, 0);
+    /* Stop continuous RX before writing the shared packet buffer. */
+    return write_param(CMD_SET_STANDBY, STANDBY_RC) &&
+           sx126x_spi_write(msg, len + 2) && start_transfer(ANT_TX, len, 0);
 }
 
 bool sx126x_request(uint32_t timeout_ms) {

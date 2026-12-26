@@ -12,7 +12,7 @@
 #include "queue.h"
 #include "util.h"
 
-#define PREAMBLE_SYMBOLS      25
+#define PREAMBLE_MIN_SYMBOLS  18
 #define SYNC_WORD             0x1424
 #define CALIBRATE_PERIOD_MS   60000
 #define IRQ_TIMEOUT_MS        60000
@@ -42,15 +42,25 @@ static void reset_packet_state(void) {
     csma_set_busy(false, monotonic_ms());
 }
 
+/* Match RNode firmware: target 24 ms, or 6 ms above 30 kbit/s. */
+static uint8_t preamble_symbols(const radio_settings_t *s) {
+    uint32_t bw = sx126x_bw_hz(s->bw);
+    uint32_t chips = 1U << s->sf;
+    uint32_t bitrate = bw * s->sf * 4 / (chips * (LORA_CR_BASE + s->cr));
+    uint32_t target_ms = bitrate > 30000 ? 6 : 24;
+    uint32_t symbols = (target_ms * bw + 1000 * chips - 1) / (1000 * chips);
+    return symbols < PREAMBLE_MIN_SYMBOLS ? PREAMBLE_MIN_SYMBOLS : symbols;
+}
+
 static bool start_receiver(void) {
     const radio_settings_t *s = &radio.settings;
     reset_packet_state();
-    if (!s->sf || !sx126x_begin() ||
+    if (s->sf < 5 || s->sf > 12 || !sx126x_begin() ||
         !sx126x_set_dio3_txco_ctrl(DIO3_OUTPUT_1_8, TXCO_DELAY_10) ||
         !sx126x_set_freq(s->freq_hz) ||
         !sx126x_set_tx_power(s->tx_power_dbm) ||
         !sx126x_set_lora_modulation(s->sf, s->bw, s->cr, LDRO_OFF) ||
-        !sx126x_set_lora_packet(HEADER_EXPLICIT, PREAMBLE_SYMBOLS, PACKET_FRAME_MAX, CRC_ON) ||
+        !sx126x_set_lora_packet(HEADER_EXPLICIT, preamble_symbols(s), PACKET_FRAME_MAX, CRC_ON) ||
         !sx126x_set_sync_word(SYNC_WORD) ||
         !sx126x_request(RX_CONTINUOUS)) {
         radio.mode = MODE_OFF;

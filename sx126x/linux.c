@@ -20,6 +20,7 @@ enum {
     SPI_SPEED_HZ = 1000000,
     RESET_DELAY_US = 10000,
     ANT_SWITCH_US = 100,
+    TX_ENABLE_US = 2000,
     BUSY_POLL_US = 1000,
     BUSY_TIMEOUT_US = 100000
 };
@@ -171,7 +172,12 @@ bool sx126x_switch_ant(antenna_t antenna) {
         return false;
     }
     usleep(ANT_SWITCH_US);
-    return set_gpio(tx ? TX_EN : RX_EN, 1);
+    if (!set_gpio(tx ? TX_EN : RX_EN, 1)) {
+        return false;
+    }
+    /* E22-900M30S requires 2 ms after TXEN rises before transmission. */
+    if (tx) usleep(TX_ENABLE_US);
+    return true;
 }
 
 static bool spi_transfer(struct spi_ioc_transfer *parts, size_t count) {
